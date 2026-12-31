@@ -166,3 +166,66 @@ def test_temporary_override_reverts_after_expiry(provider):
         as_of="2027-02-10T12:00:00Z",
     )
     assert "Brisbane" in after["injected_text"] and "Sydney" not in after["injected_text"]
+
+
+def test_shared_vault_facts_table_conflict_correction_and_full_history_forget(provider):
+    """Regression: external brill-brain facts-table conflict must retract cleanly (no stale winner),
+    and forgetting a dotted fact key must physically erase superseded and retracted history too."""
+    from brill_brain import ledger as bb_ledger
+
+    # 1) Seed an external facts-table entry (as `brill-brain remember --key ...` does on a shared vault)
+    bb_ledger.remember(
+        provider._brain.dir,
+        key="vendor.compliance.instance",
+        value="eu",
+        space="personal",
+        confirmed=True,
+        source_text="Example Co compliance workspace runs on the EU regional instance.",
+        author="Alex Example",
+        agent="cli",
+    )
+
+    # 2) Conflicting write from Hermes creates a clean native dispute with ZERO stale facts-table leak
+    provider.on_turn_start(1, "Wait, Robin said our compliance workspace is on the US regional instance.")
+    disp = call(
+        provider,
+        "brain_remember",
+        fact="Example Co compliance workspace runs on the US regional instance.",
+        key="vendor.compliance.instance",
+        value="us",
+        quote="compliance workspace is on the US regional instance",
+    )
+    assert disp["status"] == "remembered" and disp["fact_status"] == "disputed", disp
+    assert {v["value"] for v in disp["values"]} == {"eu", "us"}
+    # auto_turn stays completely silent (no stale facts-table EU winner!)
+    assert provider.prefetch("Which regional instance does Example Co compliance use?") == ""
+    prev_exp = call(provider, "brain_preview", query="Which regional instance does Example Co compliance use?", mode="explicit_recall")
+    assert prev_exp["would_load"] is True and len(prev_exp["lines"]) == 2
+
+    # 3) Explicit correction resolves cleanly to a single winner
+    provider.on_turn_start(2, "Facilities confirmed the compliance workspace is permanently on the AU regional instance.")
+    resolved = call(
+        provider,
+        "brain_remember",
+        fact="Example Co compliance workspace runs on the AU regional instance.",
+        key="vendor.compliance.instance",
+        value="au",
+        quote="compliance workspace is permanently on the AU regional instance",
+        correct=True,
+    )
+    assert resolved["status"] == "remembered" and resolved["fact_status"] == "current", resolved
+    got = call(provider, "brain_get", id="vendor.compliance.instance")
+    assert got["facts"][0]["status"] == "current" and got["facts"][0]["value"] == "au"
+
+    # 4) Forgetting the dotted key physically erases current, superseded, AND retracted history
+    superseded_ids = [v["id"] for v in disp.get("values", []) if v.get("id")]
+    gone = call(provider, "brain_forget", target="vendor.compliance.instance")
+    assert gone["status"] == "forgotten" and gone["physical_scrub_complete"] is True, gone
+    assert "error" in call(provider, "brain_get", id="vendor.compliance.instance")
+    for old_id in superseded_ids + [disp["claim_id"], resolved["claim_id"]]:
+        assert "error" in call(provider, "brain_get", id=old_id)
+    raw_db = (provider._brain.dir / "brain.sqlite3").read_bytes()
+    assert b"US regional instance" not in raw_db
+    assert b"AU regional instance" not in raw_db
+    assert b"EU regional instance" not in raw_db
+

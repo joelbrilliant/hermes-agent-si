@@ -65,6 +65,44 @@ _ATTRIBUTION_VERBS = (
     "preferred",
     "signed off",
 )
+_ATTRIBUTION_NOUNS = (
+    "decision",
+    "approval",
+    "preference",
+    "ruling",
+    "view",
+    "instruction",
+    "instructions",
+    "words",
+    "call",
+    "sign-off",
+    "signoff",
+    "order",
+    "orders",
+    "position",
+    "promise",
+    "request",
+)
+_PASSIVE_VERBS = (
+    "said",
+    "stated",
+    "claimed",
+    "decided",
+    "agreed",
+    "approved",
+    "confirmed",
+    "told",
+    "asked",
+    "promised",
+    "chosen",
+    "ordered",
+    "instructed",
+    "rejected",
+    "refused",
+    "declined",
+    "requested",
+    "signed off",
+)
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})?)?$")
 
 
@@ -156,20 +194,54 @@ def attribution_problem(fact: str, quote: str, principal_name: str | None) -> st
     first = owner.split()[0].casefold()
     if len(first) >= 2 and first not in candidates:
         candidates.append(first)
-    # Remove explicit quoted spans from the fact before checking for unquoted attribution.
-    unquoted = _QUOTED_SPAN.sub(" ", str(fact or "").translate(_QUOTES))
-    unquoted_norm = normalise(unquoted)
     quote_norm = normalise(quote)
+
+    # Strip quoted spans ONLY when the quoted span actually appears in the user's quote;
+    # fabricated quotes like "Alex decided" must NOT bypass the attribution check.
+    fact_straight = str(fact or "").translate(_QUOTES)
+
+    def _strip_if_verified(match: re.Match[str]) -> str:
+        inner = normalise(match.group(0)[1:-1])
+        return " " if (inner and inner in quote_norm) else match.group(0)[1:-1]
+
+    checked_norm = normalise(_QUOTED_SPAN.sub(_strip_if_verified, fact_straight))
     names_pat = "|".join(re.escape(c) for c in sorted(candidates, key=len, reverse=True))
     verbs_pat = "|".join(re.escape(v) for v in _ATTRIBUTION_VERBS)
-    pattern = re.compile(rf"\b(?:{names_pat})\b(?:\s+[a-z0-9'_-]+){{0,2}}\s+\b({verbs_pat})\b")
-    for match in pattern.finditer(unquoted_norm):
+    passive_pat = "|".join(re.escape(v) for v in _PASSIVE_VERBS)
+    nouns_pat = "|".join(re.escape(n) for n in _ATTRIBUTION_NOUNS)
+
+    err = (
+        f"fact attributes words or a decision to {owner} without quoting those words. "
+        "Reword neutrally (what is true, not who decided or said it), or quote the user's exact words."
+    )
+
+    # 1) Active voice within a 6-word window, including possessive typos ("Alex's decided")
+    active_re = re.compile(
+        rf"\b(?:{names_pat})(?:'s)?\b(?:\s+[a-z0-9'_-]+){{0,6}}\s+\b({verbs_pat})\b"
+    )
+    for match in active_re.finditer(checked_norm):
         verb = match.group(1)
         if not re.search(rf"\b{re.escape(verb)}\b", quote_norm):
-            return (
-                f"fact attributes words or a decision to {owner} without quoting those words. "
-                "Reword neutrally (what is true, not who decided or said it), or quote the user's exact words."
-            )
+            return err
+
+    # 2) Passive voice ("decided by Alex", "signed off on by Alex Example")
+    passive_re = re.compile(
+        rf"\b({passive_pat})\b(?:\s+[a-z0-9'_-]+){{0,4}}\s+\bby\s+(?:{names_pat})\b"
+    )
+    for match in passive_re.finditer(checked_norm):
+        verb = match.group(1)
+        if not re.search(rf"\b{re.escape(verb)}\b", quote_norm):
+            return err
+
+    # 3) Possessive attribution nouns ("Alex's decision", "Alex's approval")
+    poss_re = re.compile(
+        rf"\b(?:{names_pat})'s\b(?:\s+[a-z0-9'_-]+){{0,3}}\s+\b({nouns_pat})\b"
+    )
+    for match in poss_re.finditer(checked_norm):
+        noun = match.group(1)
+        if not re.search(rf"\b{re.escape(noun)}\b", quote_norm):
+            return err
+
     return None
 
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import shutil
 import sqlite3
@@ -26,6 +27,8 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
+
+logger = logging.getLogger(__name__)
 
 from . import _vendor  # noqa: F401  (vendor/ on sys.path)
 from . import remember as evidence
@@ -200,10 +203,7 @@ class Brain:
             scope=scope,
             exist_ok=True,
         )
-        try:
-            bb_human_md.refresh_overview(target)
-        except Exception:
-            pass
+        bb_human_md.write_overview_md(target)
         return cls(target), outcome
 
     def migrate_from_v02(self) -> dict[str, Any]:
@@ -269,6 +269,22 @@ class Brain:
             stage_dir = stage_parent / brain_name
             migrated_records = 0
             migrated_claims = 0
+            skipped_records: list[dict[str, str]] = []
+            skipped_claims: list[dict[str, str]] = []
+            used_ids: set[str] = set()
+
+            def _safe_migrated_id(raw_id: str, prefix: str, fallback_seed: str) -> str:
+                cand = raw_id.strip()
+                if not cand or not re.fullmatch(r"[A-Za-z0-9._:-]{1,120}", cand):
+                    cand = f"{prefix}-{evidence.slug(cand or fallback_seed, 48)}-{evidence.digest(cand or fallback_seed, size=8)}"
+                base = cand
+                n = 2
+                while cand.lower() in used_ids:
+                    cand = f"{base}-{n}"
+                    n += 1
+                used_ids.add(cand.lower())
+                return cand
+
             try:
                 bb_store.init_instance(
                     stage_dir,
@@ -285,6 +301,7 @@ class Brain:
                     title = str(rec.get("title") or rid or "Migrated note").strip()[:120]
                     if not body:
                         continue
+                    safe_rid = _safe_migrated_id(rid, "rec-mig", body)
                     src = sources_by_id.get(str(rec.get("source_id") or ""))
                     src_text = str((src or {}).get("content") or body)
                     obs = str(rec.get("updated_at") or rec.get("created_at") or now_iso)
@@ -292,7 +309,7 @@ class Brain:
                         obs = f"{obs}T00:00:00Z"
                     rkind, rtags = _record_kind_and_tags(str(rec.get("kind") or "note"), extra_tags=("migrated_v02",))
                     ev = bb_truth.MemoryEvent(
-                        event_id=rid or f"rec-mig-{hashlib.sha256(body.encode()).hexdigest()[:10]}",
+                        event_id=safe_rid,
                         timestamp=obs,
                         space="personal",
                         kind=rkind,  # type: ignore[arg-type]
@@ -307,15 +324,18 @@ class Brain:
                         tags=rtags,
                     )
                     try:
-                        bb_ledger.note(stage_dir, ev)
-                        migrated_records += 1
-                    except Exception:
-                        continue
+                        res = bb_ledger.note(stage_dir, ev)
+                        act = str(res.get("action") or res.get("status") or "")
+                        if act.startswith("reject") or act.startswith("drop"):
+                            skipped_records.append({"id": rid or safe_rid, "reason": "; ".join(res.get("warnings") or []) or act})
+                        else:
+                            migrated_records += 1
+                    except Exception as exc:
+                        skipped_records.append({"id": rid or safe_rid, "reason": f"{type(exc).__name__}: {exc}"})
 
                 for key, claims in old_claims_by_key.items():
                     if not _FACT_KEY_RE.fullmatch(key):
                         continue
-                    # Group distinct values; multiple distinct values become a native dispute!
                     seen_vals: dict[str, dict[str, Any]] = {}
                     for clm in claims:
                         val = str(clm.get("value_raw") or clm.get("value") or "").strip()
@@ -331,10 +351,11 @@ class Brain:
                         as_of = str(clm.get("as_of") or "")
                         if idx == 0 and as_of and len(as_of) == 10:
                             base_ts = f"{as_of}T00:00:00Z"
-                        cid = str(clm.get("id") or f"rec-mig-clm-{hashlib.sha256(f'{key}:{val}'.encode()).hexdigest()[:10]}")
+                        raw_cid = str(clm.get("id") or "")
+                        safe_cid = _safe_migrated_id(raw_cid, "rec-mig-clm", f"{key}:{val}")
                         ev = bb_truth.MemoryEvent(
-                            event_id=cid,
-                            timestamp=base_ts,  # identical timestamp preserves multi-value dispute natively
+                            event_id=safe_cid,
+                            timestamp=base_ts,
                             space="personal",
                             kind="fact",
                             project="general",
@@ -349,15 +370,16 @@ class Brain:
                             tags=("migrated_v02",),
                         )
                         try:
-                            bb_ledger.note(stage_dir, ev)
-                            migrated_claims += 1
-                        except Exception:
-                            continue
+                            res = bb_ledger.note(stage_dir, ev)
+                            act = str(res.get("action") or res.get("status") or "")
+                            if act.startswith("reject") or act.startswith("drop"):
+                                skipped_claims.append({"key": key, "id": raw_cid or safe_cid, "reason": "; ".join(res.get("warnings") or []) or act})
+                            else:
+                                migrated_claims += 1
+                        except Exception as exc:
+                            skipped_claims.append({"key": key, "id": raw_cid or safe_cid, "reason": f"{type(exc).__name__}: {exc}"})
 
-                try:
-                    bb_human_md.refresh_overview(stage_dir)
-                except Exception:
-                    pass
+                bb_human_md.write_overview_md(stage_dir)
 
                 # Back up old files before swapping
                 for old_path in (old_db, old_toml, old_sess):
@@ -385,10 +407,18 @@ class Brain:
             finally:
                 shutil.rmtree(stage_parent, ignore_errors=True)
 
+            if skipped_records or skipped_claims:
+                logger.warning(
+                    "agent-si v0.2 migration skipped %d record(s) and %d claim(s); originals preserved in .v02.bak",
+                    len(skipped_records),
+                    len(skipped_claims),
+                )
             return {
                 "status": "migrated",
                 "records_migrated": migrated_records,
                 "claims_migrated": migrated_claims,
+                "skipped_records": skipped_records,
+                "skipped_claims": skipped_claims,
             }
 
     def config(self) -> bb_config.BrainConfig:
@@ -489,6 +519,34 @@ class Brain:
                 (key, self.space),
             ).fetchall()
             return [dict(r) for r in rows]
+        finally:
+            con.close()
+
+    def _all_slot_records(self, key: str) -> list[dict[str, Any]]:
+        """Every slot-keyed record for a dotted fact key across ALL lifecycle states (including superseded/reversed)."""
+        con = bb_store.connect_ro(self.dir)
+        try:
+            rows = con.execute(
+                """
+                SELECT id, status FROM records
+                WHERE slot = ? AND space = ?
+                ORDER BY rowid ASC
+                """,
+                (key, self.space),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            con.close()
+
+    def _has_any_fact_row(self, key: str) -> bool:
+        """True if `facts` holds a row for `(space, key)` in ANY status (including retracted)."""
+        con = bb_store.connect_ro(self.dir)
+        try:
+            row = con.execute(
+                "SELECT 1 FROM facts WHERE space = ? AND key = ? LIMIT 1",
+                (self.space, key),
+            ).fetchone()
+            return row is not None
         finally:
             con.close()
 
@@ -856,10 +914,7 @@ class Brain:
         )
         with self._write_lock:
             res = bb_ledger.note(self.dir, ev)
-            try:
-                bb_human_md.refresh_overview(self.dir)
-            except Exception:
-                pass
+            bb_human_md.write_overview_md(self.dir)
         action = str(res.get("action") or res.get("status") or "")
         if action.startswith("reject"):
             warnings = res.get("warnings") or []
@@ -939,10 +994,7 @@ class Brain:
                         author=author or "The user",
                         agent=AGENT,
                     )
-                    try:
-                        bb_human_md.refresh_overview(self.dir)
-                    except Exception:
-                        pass
+                    bb_human_md.write_overview_md(self.dir)
                     return {
                         "status": "remembered",
                         "fact_key": key,
@@ -974,10 +1026,7 @@ class Brain:
                     idempotency_key=f"hermes:{cid}",
                 )
                 res = bb_ledger.note(self.dir, ev)
-                try:
-                    bb_human_md.refresh_overview(self.dir)
-                except Exception:
-                    pass
+                bb_human_md.write_overview_md(self.dir)
                 action = str(res.get("action") or res.get("status") or "")
                 if action.startswith("reject"):
                     return {"status": "refused", "step": "claim", "error": "; ".join(res.get("warnings") or []) or action}
@@ -1006,10 +1055,7 @@ class Brain:
                         author=author or "The user",
                         agent=AGENT,
                     )
-                    try:
-                        bb_human_md.refresh_overview(self.dir)
-                    except Exception:
-                        pass
+                    bb_human_md.write_overview_md(self.dir)
                     return {
                         "status": "remembered",
                         "fact_key": key,
@@ -1019,12 +1065,15 @@ class Brain:
                         "fact_status": "current",
                         "note": f"{key} updated to {value}. Prior value preserved in history.",
                     }
-                # If a legacy facts row also existed alongside slots, retire it cleanly so truth has one winner
+                # If a legacy facts row also existed alongside slots, retract it cleanly (never swallow errors!)
                 if existing_table:
-                    try:
-                        bb_ledger.retract(self.dir, key, space=self.space, reason="superseded_by_correction", agent=AGENT)
-                    except Exception:
-                        pass
+                    bb_ledger.retract(
+                        self.dir,
+                        key,
+                        space=self.space,
+                        reason="superseded_by_correction",
+                        actor=AGENT,
+                    )
                 ev = bb_truth.MemoryEvent(
                     event_id=cid,
                     timestamp=now_iso,
@@ -1043,10 +1092,7 @@ class Brain:
                     idempotency_key=f"hermes:{cid}",
                 )
                 res = bb_ledger.note(self.dir, ev)
-                try:
-                    bb_human_md.refresh_overview(self.dir)
-                except Exception:
-                    pass
+                bb_human_md.write_overview_md(self.dir)
                 action = str(res.get("action") or res.get("status") or "")
                 if action.startswith("reject"):
                     return {"status": "refused", "step": "claim", "error": "; ".join(res.get("warnings") or []) or action}
@@ -1061,7 +1107,6 @@ class Brain:
                 }
 
             # 3) Default anti-hallucination mode (`correct=False`): dispute on conflict, never silent overwrite
-            # Check idempotent match first (same normalized value already stored)
             for row in existing_slots:
                 if _extract_fact_value(row).casefold() == value.casefold():
                     after = self._format_fact_get(key)
@@ -1089,10 +1134,10 @@ class Brain:
                         out["note"] = "The claim cites the user's message. brain_get on the key shows the value with its source and date."
                     return out
 
-            # If an external brill-brain `facts` row exists with the same value, idempotent return
-            if existing_table and not existing_slots:
+            # If an external brill-brain `facts` row exists (with or without stray slots), reconcile cleanly
+            if existing_table:
                 cur_val = str(existing_table[0].get("value") or "")
-                if cur_val.casefold() == value.casefold():
+                if not existing_slots and cur_val.casefold() == value.casefold():
                     return {
                         "status": "remembered",
                         "fact_key": key,
@@ -1103,30 +1148,38 @@ class Brain:
                         "idempotent": True,
                         "note": "The claim cites the user's message. brain_get on the key shows the value with its source and date.",
                     }
-                # Different value vs existing `facts` row: preserve original claim in slot record + retract single facts row
-                # so the conflict becomes a real native dispute and auto_turn never flips a coin!
+                # Retract single facts-table row FIRST and carry its claim into a slot record so auto_turn
+                # NEVER sees a stale active facts-table winner during a dispute!
                 orig = existing_table[0]
                 orig_ts = str(orig.get("updated_at") or now_iso)
                 orig_cid = f"rec-fact-{evidence.digest(key, cur_val, str(orig.get('source_id') or ''), size=12)}"
-                orig_ev = bb_truth.MemoryEvent(
-                    event_id=orig_cid,
-                    timestamp=orig_ts,
-                    space=self.space,  # type: ignore[arg-type]
-                    kind="fact",
-                    project=str(orig.get("project_id") or "general"),
-                    slot=key,
-                    title=f"{key}: {cur_val}",
-                    content=str(orig.get("quote") or cur_val),
-                    source_text=str(orig.get("source_content") or orig.get("quote") or cur_val),
-                    author=str(orig.get("source_author") or "The user"),
-                    harness=AGENT,
-                    epistemic="settled",
-                    source_type="user_direct",
-                    tags=(f"{_FACT_VALUE_TAG_PREFIX}{cur_val}",),
-                    idempotency_key=f"hermes:{orig_cid}",
+                has_orig = any(_extract_fact_value(r).casefold() == cur_val.casefold() for r in existing_slots)
+                bb_ledger.retract(
+                    self.dir,
+                    key,
+                    space=self.space,
+                    reason="moved_to_disputed_slot",
+                    actor=AGENT,
                 )
-                bb_ledger.note(self.dir, orig_ev)
-                bb_ledger.retract(self.dir, key, space=self.space, reason="moved_to_disputed_slot", agent=AGENT)
+                if not has_orig:
+                    orig_ev = bb_truth.MemoryEvent(
+                        event_id=orig_cid,
+                        timestamp=orig_ts,
+                        space=self.space,  # type: ignore[arg-type]
+                        kind="fact",
+                        project=str(orig.get("project_id") or "general"),
+                        slot=key,
+                        title=f"{key}: {cur_val}",
+                        content=str(orig.get("quote") or cur_val),
+                        source_text=str(orig.get("source_content") or orig.get("quote") or cur_val),
+                        author=str(orig.get("source_author") or "The user"),
+                        harness=AGENT,
+                        epistemic="settled",
+                        source_type="user_direct",
+                        tags=(f"{_FACT_VALUE_TAG_PREFIX}{cur_val}",),
+                        idempotency_key=f"hermes:{orig_cid}",
+                    )
+                    bb_ledger.note(self.dir, orig_ev)
                 existing_slots = self._slot_records(key)
 
             # Match primary observed_at when a different value already exists on `key` -> native brill-brain dispute!
@@ -1149,10 +1202,7 @@ class Brain:
                 idempotency_key=f"hermes:{cid}",
             )
             res = bb_ledger.note(self.dir, ev)
-            try:
-                bb_human_md.refresh_overview(self.dir)
-            except Exception:
-                pass
+            bb_human_md.write_overview_md(self.dir)
 
         action = str(res.get("action") or res.get("status") or "")
         if action.startswith("reject"):
@@ -1193,15 +1243,16 @@ class Brain:
         if not clean:
             return {"error": "target is required"}
         with self._write_lock:
-            # Dotted fact key: forget both facts-table row (if any) and all slot records on that key!
+            # Dotted fact key: forget facts-table row (in ANY status, including retracted) AND every
+            # slot record across ALL lifecycle states (active, disputed, superseded, reversed, inbox).
             if _FACT_KEY_RE.fullmatch(clean):
-                slot_rows = self._slot_records(clean)
-                table_facts = list(bb_search.fact_get(self.dir, clean, space=self.space, detail=False).get("facts") or [])
-                if not slot_rows and not table_facts:
+                slot_rows = self._all_slot_records(clean)
+                has_fact = self._has_any_fact_row(clean)
+                if not slot_rows and not has_fact:
                     return {"error": f"no fact {clean!r} found in this brain"}
                 forgotten_ids: list[str] = []
                 phys_ok = True
-                if table_facts:
+                if has_fact:
                     res = bb_ledger.forget(self.dir, clean, space=self.space, reason="user_forget", agent=AGENT)
                     forgotten_ids.append(clean)
                     phys_ok = phys_ok and bool(res.get("physical_scrub_complete", True))
@@ -1209,10 +1260,7 @@ class Brain:
                     res = bb_ledger.forget(self.dir, row["id"], space=self.space, reason="user_forget", agent=AGENT)
                     forgotten_ids.append(row["id"])
                     phys_ok = phys_ok and bool(res.get("physical_scrub_complete", True))
-                try:
-                    bb_human_md.refresh_overview(self.dir)
-                except Exception:
-                    pass
+                bb_human_md.write_overview_md(self.dir)
                 return {
                     "status": "forgotten",
                     "target": clean,
@@ -1221,16 +1269,12 @@ class Brain:
                 }
 
             try:
-                # Session IDs omit space when vault is shared; pass self.space for personal/work vaults.
                 cfg_scope = self.config().scope
                 sp = self.space if cfg_scope in ("personal", "work") else None
                 res = bb_ledger.forget(self.dir, clean, space=sp, reason="user_forget", agent=AGENT)
             except Exception as exc:
                 return {"error": str(exc)}
-            try:
-                bb_human_md.refresh_overview(self.dir)
-            except Exception:
-                pass
+            bb_human_md.write_overview_md(self.dir)
             return {
                 "status": "forgotten",
                 "target": res.get("id") or clean,

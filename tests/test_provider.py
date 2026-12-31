@@ -523,6 +523,7 @@ def test_legacy_v02_migration_backs_up_and_preserves_notes_and_disputes(plugin, 
             CREATE TABLE claims (id TEXT PRIMARY KEY, key TEXT, value_raw TEXT, status TEXT, as_of TEXT, quote TEXT, source_id TEXT);
             INSERT INTO sources VALUES ('src-1', 'user_note', 'chat', 'Our standby cluster is located in Tokyo.');
             INSERT INTO records VALUES ('rec-legacy-1', 'note', 'active', 'general', 'Standby cluster', 'Standby in Tokyo', 'Our standby cluster is located in Tokyo.', 'src-1', '2026-10-01');
+            INSERT INTO records VALUES ('rec legacy with spaces', 'note', 'active', 'general', 'Spaced note', 'Spaced note summary', 'The failover playbook lives in runbooks/failover.md.', 'src-1', '2026-10-02');
             INSERT INTO claims VALUES ('clm-1', 'vendor.region', 'eu', 'active', '2026-10-01', 'eu region', 'src-1');
             INSERT INTO claims VALUES ('clm-2', 'vendor.region', 'us', 'active', '2026-10-02', 'us region', 'src-1');
             """
@@ -541,6 +542,10 @@ def test_legacy_v02_migration_backs_up_and_preserves_notes_and_disputes(plugin, 
         assert (managed / "brain.toml.v02.bak").is_file()
         rec = call(prov, "brain_get", id="rec-legacy-1")
         assert "Tokyo" in rec["row"]["body"]
+        # Legacy note with spaces in its ID is sanitised and preserved (never silently dropped)
+        spaced = call(prov, "brain_search", query="failover playbook", side="truth")
+        assert spaced["hits"] and "failover" in json.dumps(spaced["hits"]).lower()
+        assert "Tokyo" in (managed / "OVERVIEW.md").read_text(encoding="utf-8")
         fact = call(prov, "brain_get", id="vendor.region")
         assert fact["facts"][0]["status"] == "disputed"
         assert {v["value"] for v in fact["facts"][0]["claims"]["values"]} == {"eu", "us"}

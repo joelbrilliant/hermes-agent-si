@@ -65,6 +65,19 @@ def test_quote_attribution_and_expiry_rules(plugin_module):
         "the rollout is finished and ready for shipping",
         "Alex Example",
     ) is not None
+    # Regression checks: 6-word window, possessives, passive voice, and fake curly-quoted attribution
+    for bad_fact in [
+        "Alex really very clearly decided the review is finished.",
+        "Alex's decided the review is finished.",
+        "Alex's decision was that the review is finished.",
+        "It was decided by Alex that the review is finished.",
+        "“Alex decided” the review is finished.",
+    ]:
+        assert rem.attribution_problem(
+            bad_fact,
+            "vendor review is done and the backup restore test passed",
+            "Alex Example",
+        ) is not None, f"expected attribution refusal for: {bad_fact}"
     assert rem.attribution_problem(
         "The rollout is finished and ready for shipping.",
         "the rollout is finished and ready for shipping",
