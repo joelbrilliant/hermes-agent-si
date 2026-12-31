@@ -8,7 +8,6 @@ import json
 
 
 def load_schema(plugin_dir):
-    """config_schema.py loaded by path, the way Hermes loads it (never as part of the package)."""
     spec = importlib.util.spec_from_file_location("agent_si_config_schema_under_test", plugin_dir / "config_schema.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -20,7 +19,6 @@ def test_settings_file_is_the_panels_flat_json(plugin, plugin_dir, home):
 
     schema = load_schema(plugin_dir)
     assert schema.storage == STORAGE_FLAT_JSON
-    # hermes_cli/web_routers/memory_providers._flat_json_path: get_hermes_home() / provider.name / "config.json"
     assert plugin.settings.settings_path(home) == home / schema.name / "config.json"
     wizard = {f["key"] for f in plugin.AgentSiMemoryProvider().get_config_schema()}
     assert wizard == {f.key for f in schema.fields} == {"principal", "brain_dir", "index_sessions"}
@@ -38,15 +36,23 @@ def test_wizard_values_are_stored_as_the_panel_stores_them(plugin, home):
 
 
 def test_a_panel_write_turns_indexing_off_for_the_provider(plugin, plugin_module, home, tmp_path, monkeypatch):
-    # What the dashboard's PUT stores for the bool field: JSON false, not the string "false".
     folder = home / "agent-si"
     folder.mkdir()
     (folder / "config.json").write_text(json.dumps({"principal": "Alex Example", "index_sessions": False}))
     history = plugin_module("history")
     empty = tmp_path / "empty"
     empty.mkdir()
-    monkeypatch.setattr(plugin, "roots_for", lambda hermes_home, **_: history.roots_for(
-        hermes_home, claude=empty / "claude", codex=empty / "codex", grok=empty / "grok"))
+    monkeypatch.setattr(
+        plugin,
+        "roots_for",
+        lambda hermes_home, **_: history.roots_for(
+            hermes_home,
+            claude=empty / "claude",
+            codex=empty / "codex",
+            grok=empty / "grok",
+            antigravity=empty / "antigravity",
+        ),
+    )
     prov = plugin.AgentSiMemoryProvider()
     prov.initialize("sess-1", hermes_home=str(home), platform="cli", agent_context="primary")
     try:
@@ -63,5 +69,5 @@ def test_a_0_1_0_settings_file_is_adopted_once(plugin, home):
     assert plugin.settings.load(home) == {"principal": "Alex Example", "index_sessions": "no"}
     assert not legacy.exists() and (home / "agent-si" / "config.json").is_file()
     assert plugin.settings.as_bool(plugin.settings.load(home)["index_sessions"]) is False
-    plugin.settings.save(home, {"index_sessions": "no"})  # the next save rewrites the value in the panel's form
+    plugin.settings.save(home, {"index_sessions": "no"})
     assert json.loads((home / "agent-si" / "config.json").read_text())["index_sessions"] is False

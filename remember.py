@@ -1,11 +1,15 @@
-"""Evidence for brain_remember: the quote must be the user's own words from this conversation, and the two packets
-(the captured message as a source, the record citing it) are built here. The engine's evidence gate then checks
-every quoted span in the record against the source and refuses words put in the principal's mouth."""
+"""Evidence and validation rules for brain_remember.
+
+Every memory kept from chat must quote at least five consecutive words the user
+actually typed in the current conversation. When an owner name is set, the
+attribution rule also refuses facts that put words or a decision in the owner's
+mouth without quoting those words.
+"""
 from __future__ import annotations
 
 import hashlib
 import re
-from datetime import date
+from datetime import date, datetime
 
 MIN_QUOTE_WORDS = 5
 MAX_QUOTE_CHARS = 600
@@ -13,15 +17,59 @@ MAX_FACT_CHARS = 2000
 MAX_TITLE_CHARS = 120
 MAX_VALUE_CHARS = 200
 MAX_KEY_CHARS = 120
-KINDS = ("note", "process", "learning", "gotcha", "reference", "question")
-FACT_KEY_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")  # the engine's FACT_KEY
+KINDS = (
+    "note",
+    "fact",
+    "decision",
+    "preference",
+    "constraint",
+    "process",
+    "learning",
+    "gotcha",
+    "reference",
+    "question",
+    "action",
+    "episode",
+)
+FACT_KEY_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
 
 _SPACE = re.compile(r"\s+")
-_QUOTES = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"', " ": " "})
+_QUOTES = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"', "\u00a0": " "})
+_QUOTED_SPAN = re.compile(r'"[^"]*"|\'[^\']*\'')
+_ATTRIBUTION_VERBS = (
+    "said",
+    "stated",
+    "claimed",
+    "decided",
+    "agreed",
+    "approved",
+    "confirmed",
+    "told",
+    "asked",
+    "promised",
+    "chose",
+    "ordered",
+    "instructed",
+    "insisted",
+    "rejected",
+    "refused",
+    "declined",
+    "committed",
+    "wants",
+    "wanted",
+    "thinks",
+    "thought",
+    "believes",
+    "believed",
+    "prefers",
+    "preferred",
+    "signed off",
+)
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})?)?$")
 
 
 def normalise(text: str) -> str:
-    """Whitespace collapsed, curly quotes straightened, case folded: how a quote is matched to a message."""
+    """Whitespace collapsed, curly quotes straightened, case folded."""
     return _SPACE.sub(" ", str(text or "").translate(_QUOTES)).strip().casefold()
 
 
@@ -47,8 +95,81 @@ def quote_problem(quote: str) -> str | None:
 
 def key_problem(key: str) -> str | None:
     if len(key) > MAX_KEY_CHARS or not FACT_KEY_RE.fullmatch(key):
-        return ("a fact key is two or more lower-case dotted parts of letters, digits and underscores, such as "
-                "office.brisbane.lease_move_date")
+        return (
+            "a fact key is two or more lower-case dotted parts of letters, digits and underscores, such as "
+            "office.brisbane.lease_move_date"
+        )
+    return None
+
+
+def expiry_problem(expires_at: str | None) -> str | None:
+    """Validate an optional ISO-8601 expiry date/timestamp."""
+    raw = str(expires_at or "").strip()
+    if not raw:
+        return None
+    if not _ISO_DATE_RE.fullmatch(raw):
+        return "expires_at must be an ISO date or UTC timestamp like 2027-02-01 or 2027-02-01T12:00:00Z"
+    try:
+        if len(raw) == 10:
+            date.fromisoformat(raw)
+        else:
+            datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return "expires_at is not a valid calendar date or timestamp"
+    return None
+
+
+def normalize_expires_at(expires_at: str | None) -> str | None:
+    raw = str(expires_at or "").strip()
+    if not raw:
+        return None
+    if len(raw) == 10:
+        return f"{raw}T23:59:59Z"
+    return raw
+
+
+def normalize_triggers(raw: object) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        parts = re.split(r"[,;\n]+", raw)
+    elif isinstance(raw, (list, tuple, set)):
+        parts = [str(x) for x in raw]
+    else:
+        parts = [str(raw)]
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        cleaned = _SPACE.sub(" ", part).strip().casefold()
+        if len(cleaned) >= 2 and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return tuple(out[:12])
+
+
+def attribution_problem(fact: str, quote: str, principal_name: str | None) -> str | None:
+    """Refuse facts that put words or a decision in the owner's mouth without quoting those words."""
+    owner = _SPACE.sub(" ", str(principal_name or "")).strip()
+    if not owner:
+        return None
+    candidates: list[str] = [owner.casefold()]
+    first = owner.split()[0].casefold()
+    if len(first) >= 2 and first not in candidates:
+        candidates.append(first)
+    # Remove explicit quoted spans from the fact before checking for unquoted attribution.
+    unquoted = _QUOTED_SPAN.sub(" ", str(fact or "").translate(_QUOTES))
+    unquoted_norm = normalise(unquoted)
+    quote_norm = normalise(quote)
+    names_pat = "|".join(re.escape(c) for c in sorted(candidates, key=len, reverse=True))
+    verbs_pat = "|".join(re.escape(v) for v in _ATTRIBUTION_VERBS)
+    pattern = re.compile(rf"\b(?:{names_pat})\b(?:\s+[a-z0-9'_-]+){{0,2}}\s+\b({verbs_pat})\b")
+    for match in pattern.finditer(unquoted_norm):
+        verb = match.group(1)
+        if not re.search(rf"\b{re.escape(verb)}\b", quote_norm):
+            return (
+                f"fact attributes words or a decision to {owner} without quoting those words. "
+                "Reword neutrally (what is true, not who decided or said it), or quote the user's exact words."
+            )
     return None
 
 
@@ -69,74 +190,9 @@ def record_id(title: str, today: date, session_id: str, quote: str) -> str:
     return f"rec-{slug(title, 50)}-{today.strftime('%Y%m%d')}-{digest(session_id, quote)}"
 
 
-def source_packet(*, collector: str, source: str, session_id: str, message: str, author_person_id: str | None,
-                  speaker: str, today: date, platform: str) -> dict:
-    """The user's message, captured as a user_note the collector agent adds. The brain keeps the words as written."""
-    label = f"{speaker} in Hermes ({platform}), {today.isoformat()}"
-    return {
-        "packet_version": 1,
-        "change_id": f"{collector}-{source[4:]}",
-        "agent": collector,
-        "intent": "Capture the user's message that a remembered fact quotes",
-        "ops": [{
-            "op": "add_source",
-            "row": {
-                "id": source,
-                "kind": "user_note",
-                "title": label,
-                "source_date": today.isoformat(),
-                "author_person_id": author_person_id,
-                "content": message,
-            },
-        }],
-    }
-
-
 def claim_id(session_id: str, key: str, value: str, quote: str) -> str:
-    return f"clm-hermes-{digest(session_id, key, value, quote, size=12)}"
+    return f"rec-fact-{digest(session_id, key, value, quote, size=12)}"
 
 
-def claim_packet(*, agent: str, claim: str, key: str, value: str, quote: str, source: str, locator: str,
-                 today: date) -> dict:
-    """One claim for a fact key, from the captured message. A second source with another value makes the fact
-    disputed; the engine never overwrites one claim with another."""
-    return {
-        "packet_version": 1,
-        "change_id": f"{agent}-{claim[4:]}",
-        "agent": agent,
-        "intent": f"A claim for {key} from the user's message",
-        "ops": [{
-            "op": "add_claim",
-            "source": {"source_id": source, "locator": locator},
-            "row": {"id": claim, "key": key, "value_raw": value, "basis": "reported", "as_of": today.isoformat(),
-                    "quote": quote.strip()},
-        }],
-    }
-
-
-def record_packet(*, agent: str, record: str, source: str, kind: str, title: str, fact: str, quote: str,
-                  today: date, session_id: str) -> dict:
-    """The record, citing the captured message. The quote sits in the body in quotation marks, where the evidence
-    gate checks it against the source."""
-    body = fact.strip()
-    if normalise(quote) not in normalise(body):
-        body = f'{body} The user\'s words: "{quote.strip()}"'
-    return {
-        "packet_version": 1,
-        "change_id": f"{agent}-{record[4:]}",
-        "agent": agent,
-        "intent": f"Remember: {title[:80]}",
-        "ops": [{
-            "op": "upsert_record",
-            "row": {
-                "id": record,
-                "kind": kind,
-                "status": "active",
-                "project_id": "general",
-                "title": title,
-                "summary": fact.strip()[:300],
-                "body": body,
-            },
-            "source": {"source_id": source, "locator": f"Hermes session {session_id[:12]}, {today.isoformat()}"},
-        }],
-    }
+def person_id(display_name: str) -> str:
+    return f"per-{slug(display_name, 50)}"
