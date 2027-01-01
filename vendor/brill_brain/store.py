@@ -436,11 +436,22 @@ def init_instance(
             raise StoreError(f"unsupported schema version {ver}; upgrade brill-brain")
 
         now = utc_now()
-        starter_projects = (
-            ("personal", "Personal", "Personal preferences, life admin and working style.", "personal"),
-            ("work", "Work", "Work projects, colleagues, systems and employer context.", "work"),
-            ("general", "General", "Shared notes, actions and facts across spaces.", "general"),
-        )
+        if cfg.scope == "personal":
+            starter_projects = (
+                ("personal", "Personal", "Personal preferences, life admin and working style.", "personal"),
+                ("general", "General", "General notes, projects, actions and facts in this vault.", "personal"),
+            )
+        elif cfg.scope == "work":
+            starter_projects = (
+                ("work", "Work", "Work projects, colleagues, systems and employer context.", "work"),
+                ("general", "General", "General notes, projects, actions and facts in this vault.", "work"),
+            )
+        else:
+            starter_projects = (
+                ("personal", "Personal", "Personal preferences, life admin and working style.", "personal"),
+                ("work", "Work", "Work projects, colleagues, systems and employer context.", "work"),
+                ("general", "General", "Shared notes, actions and facts across spaces.", "general"),
+            )
         for pid, title, desc, proj_space in starter_projects:
             eff_space = cfg.scope if cfg.scope in ("personal", "work") else proj_space
             con.execute(

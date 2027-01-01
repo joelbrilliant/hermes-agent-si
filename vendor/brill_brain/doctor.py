@@ -141,67 +141,140 @@ def run_doctor(instance_dir: str | Path, *, smoke: bool = False, command: str | 
         fkey = f"doctor.{token.replace('-', '_')}"
         val_init = f"initial-alpha-{token}"
         val_upd = f"updated-beta-{token}"
+        pref_tag = f"smoke{token.split('-')[-1]}"
+        pref_text = f"Prefer concise replies with runnable commands for {pref_tag}."
+        smoke_space = cfg.scope if cfg.scope in ("personal", "work") else "general"
+        smoke_project = smoke_space if smoke_space in ("personal", "work", "general") else "general"
+        smoke_pref_query = f"What are my {pref_tag} communication preferences?"
+        mcp_recall_args: dict = {
+            "query": smoke_pref_query,
+            "mode": "explicit_recall",
+            "max_items": 5,
+        }
+        mcp_silence_args: dict = {
+            "query": "Please alphabetise the words orchid, marble, and lantern.",
+            "mode": "auto_turn",
+        }
+        if cfg.scope == "shared":
+            mcp_recall_args["scope"] = "general"
+            mcp_silence_args["scope"] = "general"
+        fkey_created = False
+        pref_id: str | None = None
         try:
-            r1 = ledger.remember(inst, key=fkey, value=val_init, project="general", agent="doctor")
+            r1 = ledger.remember(inst, key=fkey, value=val_init, project=smoke_project, space=smoke_space, agent="doctor")
+            fkey_created = True
             orig_src_id = r1["source_id"]
-            r2 = ledger.correct(inst, fkey, val_upd, reason="doctor smoke test", agent="doctor")
+            r2 = ledger.correct(inst, fkey, val_upd, space=smoke_space, reason="doctor smoke test", agent="doctor")
+            rp = ledger.remember(
+                inst,
+                pref_text,
+                kind="preference",
+                project=smoke_project,
+                space=smoke_space,
+                confirmed=True,
+                agent="doctor",
+            )
+            pref_id = rp["id"]
 
             if entry is not None:
                 mcp_read = call_mcp_stdio(
                     entry,
                     [
-                        ("search", {"query": val_upd, "entities": ["fact"]}),
-                        ("fact_get", {"key": fkey, "detail": True}),
+                        ("search", {"query": val_upd, "entities": ["fact"], "space": smoke_space}),
+                        ("fact_get", {"key": fkey, "space": smoke_space, "detail": True}),
+                        ("recall", mcp_recall_args),
+                        ("recall", mcp_silence_args),
                     ],
                 )
                 s_data = json.loads(mcp_read["results"][0]["text"]) if mcp_read["ok"] else {}
                 fg_data = json.loads(mcp_read["results"][1]["text"]) if mcp_read["ok"] else {}
+                rec_data = json.loads(mcp_read["results"][2]["text"]) if mcp_read["ok"] else {}
+                sil_data = json.loads(mcp_read["results"][3]["text"]) if mcp_read["ok"] else {}
                 read_ok = (
                     mcp_read["ok"]
                     and any(h["id"] == fkey for h in s_data.get("hits", []))
                     and bool(fg_data.get("facts"))
                     and fg_data["facts"][0]["value"] == val_upd
+                    and (not rec_data.get("abstained"))
+                    and (pref_tag in str(rec_data.get("injected_text", "")))
+                    and bool(sil_data.get("abstained"))
+                    and int(sil_data.get("tokens_injected", -1)) == 0
                 )
             else:
-                s_data = search.search(inst, val_upd, entities=["fact"])
-                fg_data = search.fact_get(inst, fkey, detail=True)
-                read_ok = any(h["id"] == fkey for h in s_data["hits"]) and fg_data["facts"][0]["value"] == val_upd
+                s_data = search.search(inst, val_upd, entities=["fact"], space=smoke_space)
+                fg_data = search.fact_get(inst, fkey, space=smoke_space, detail=True)
+                rec_data = search.recall(
+                    inst,
+                    smoke_pref_query,
+                    mode="explicit_recall",
+                    scope=mcp_recall_args.get("scope"),
+                    max_items=5,
+                )
+                sil_data = search.recall(
+                    inst,
+                    "Please alphabetise the words orchid, marble, and lantern.",
+                    mode="auto_turn",
+                    scope=mcp_silence_args.get("scope"),
+                )
+                read_ok = (
+                    any(h["id"] == fkey for h in s_data["hits"])
+                    and fg_data["facts"][0]["value"] == val_upd
+                    and (not rec_data.get("abstained"))
+                    and (pref_tag in str(rec_data.get("injected_text", "")))
+                    and bool(sil_data.get("abstained"))
+                    and int(sil_data.get("tokens_injected", -1)) == 0
+                )
 
-            r3 = ledger.forget(inst, fkey, reason="doctor cleanup", agent="doctor")
+            r3 = ledger.forget(inst, fkey, space=smoke_space, reason="doctor_cleanup", agent="doctor")
+            fkey_created = False
+            r4 = ledger.forget(inst, pref_id, space=smoke_space, reason="doctor_cleanup", agent="doctor")
+            pref_id = None
 
             if entry is not None:
                 mcp_after = call_mcp_stdio(
                     entry,
                     [
-                        ("search", {"query": val_upd, "entities": ["fact", "source"]}),
-                        ("fact_get", {"key": fkey}),
-                        ("get", {"entity": "source", "id": orig_src_id}),
+                        ("search", {"query": val_upd, "entities": ["fact", "source"], "space": smoke_space}),
+                        ("fact_get", {"key": fkey, "space": smoke_space}),
+                        ("get", {"entity": "source", "id": orig_src_id, "space": smoke_space}),
+                        ("search", {"query": pref_tag, "entities": ["record", "source"], "space": smoke_space}),
                     ],
                 )
                 s_after = json.loads(mcp_after["results"][0]["text"]) if mcp_after["ok"] else {"hits": ["err"]}
                 fg_after = json.loads(mcp_after["results"][1]["text"]) if mcp_after["ok"] else {"facts": ["err"]}
                 src_after = json.loads(mcp_after["results"][2]["text"]) if mcp_after["ok"] else {"found": True}
+                pref_after = json.loads(mcp_after["results"][3]["text"]) if mcp_after["ok"] else {"hits": ["err"]}
                 gone_ok = (
                     mcp_after["ok"]
                     and not any(h["id"] == fkey for h in s_after.get("hits", []))
                     and len(fg_after.get("facts", [])) == 0
                     and src_after.get("found") is False
+                    and len(pref_after.get("hits", [])) == 0
                 )
             else:
                 gone_ok = (
-                    not any(h["id"] == fkey for h in search.search(inst, val_upd, entities=["fact", "source"])["hits"])
-                    and len(search.fact_get(inst, fkey)["facts"]) == 0
-                    and search.get_item(inst, "source", orig_src_id)["found"] is False
+                    not any(h["id"] == fkey for h in search.search(inst, val_upd, entities=["fact", "source"], space=smoke_space)["hits"])
+                    and len(search.fact_get(inst, fkey, space=smoke_space)["facts"]) == 0
+                    and search.get_item(inst, "source", orig_src_id, space=smoke_space)["found"] is False
+                    and len(search.search(inst, pref_tag, entities=["record", "source"], space=smoke_space)["hits"]) == 0
                 )
 
-            ok_smoke = (r1["status"] == "applied" and r2["status"] == "applied" and read_ok and r3["status"] == "applied" and gone_ok)
-            scrub_ok = bool(r3.get("physical_scrub_complete", True))
+            ok_smoke = (
+                r1["status"] == "applied"
+                and r2["status"] == "applied"
+                and rp["status"] == "applied"
+                and read_ok
+                and r3["status"] == "applied"
+                and r4["status"] == "applied"
+                and gone_ok
+            )
+            scrub_ok = bool(r3.get("physical_scrub_complete", True)) and bool(r4.get("physical_scrub_complete", True))
             if ok_smoke and scrub_ok:
                 smoke_status = "pass"
-                smoke_detail = "remember -> correct -> MCP read -> forget -> MCP source-redaction + physical scrub verified"
+                smoke_detail = "remember -> correct -> MCP recall/silence/search -> forget -> MCP source-redaction + physical scrub verified"
             elif ok_smoke and not scrub_ok:
                 smoke_status = "warn"
-                smoke_detail = f"logical round-trip passed, but physical cleanup deferred: {r3.get('physical_scrub_warning', 'concurrent reader active')}"
+                smoke_detail = f"logical round-trip passed, but physical cleanup deferred: {r4.get('physical_scrub_warning') or r3.get('physical_scrub_warning', 'concurrent reader active')}"
             else:
                 smoke_status = "fail"
                 smoke_detail = "round-trip mismatch"
@@ -211,6 +284,16 @@ def run_doctor(instance_dir: str | Path, *, smoke: bool = False, command: str | 
                 "detail": smoke_detail,
             })
         except Exception as exc:
+            if fkey_created:
+                try:
+                    ledger.forget(inst, fkey, space=smoke_space, reason="doctor_cleanup", agent="doctor")
+                except Exception:
+                    pass
+            if pref_id is not None:
+                try:
+                    ledger.forget(inst, pref_id, space=smoke_space, reason="doctor_cleanup", agent="doctor")
+                except Exception:
+                    pass
             checks.append({"name": "round_trip_smoke", "status": "fail", "detail": str(exc)})
 
     failed = [c for c in checks if c["status"] == "fail"]

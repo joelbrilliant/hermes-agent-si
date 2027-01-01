@@ -983,7 +983,7 @@ def _build_vault_stats(
                     if ref not in exact_refs_map[ltok]:
                         exact_refs_map[ltok].append(ref)
         else:
-            # Undotted subject/key contributes all its tokens to slot_attribute / leaf_props (fixes C10).
+            # Undotted subject/key contributes all its tokens to slot_attribute / leaf_props.
             for ltok in (slug, *_split_ident(slug)):
                 key_leaf_props.add(ltok)
                 structural_tokens.add(ltok)
@@ -1035,7 +1035,7 @@ def _build_vault_stats(
                     tsp = str(tr[0])
                     if tr[1]:
                         tomb_space_ids.add((tsp, str(tr[1]).lower()))
-                    if tr[2]:
+                    if tr[2] and str(tr[2]) not in truth.TRIVIAL_SCALAR_HASHES:
                         tomb_space_hashes.add((tsp, str(tr[2])))
             except sqlite3.Error:
                 pass
@@ -1091,19 +1091,8 @@ def _build_vault_stats(
             continue
         fkey = str(frow["key"])
         fval = str(frow["value"] or "")
-        if tomb_space_ids or tomb_space_hashes:
-            f_chash = (
-                str(frow["content_sha256"] or "")
-                if "content_sha256" in fact_cols
-                else ""
-            ) or truth.normalize_content_hash(fval)
-            f_val_hash = truth.normalize_content_hash(fval)
-            if (
-                (fspace, fkey.lower()) in tomb_space_ids
-                or (f_chash and (fspace, f_chash) in tomb_space_hashes)
-                or (f_val_hash and (fspace, f_val_hash) in tomb_space_hashes)
-            ):
-                continue
+        if tomb_space_ids and (fspace, fkey.lower()) in tomb_space_ids:
+            continue
         if "valid_from" in fact_cols:
             try:
                 vf = truth.parse_iso_utc(frow["valid_from"]) if frow["valid_from"] else None
@@ -1804,7 +1793,7 @@ def build_candidate_surfaces(
             if leaf_phrase and " " in leaf_phrase:
                 exact_phrases.add(leaf_phrase)
         else:
-            # Undotted subject/key belongs entirely to slot_attribute + predicate_tokens (fixes C10).
+            # Undotted subject/key belongs entirely to slot_attribute + predicate_tokens.
             undotted_toks = _split_ident(slug)
             slot_attribute.add(slug)
             slot_attribute.update(undotted_toks)
@@ -2201,6 +2190,7 @@ def _hydrate_and_evaluate_refs(
             all_ids_lower = sorted({
                 *(rid.lower() for rid in rec_rows_by_id.keys()),
                 *(str(fr["key"]).lower() for fr in fact_rows),
+                *(str(ov["id"]).lower() for ovs in overrides_by_space_key.values() for ov in ovs),
             })
             all_hashes: set[str] = set()
             for r in rec_rows_by_id.values():
@@ -2243,28 +2233,29 @@ def _hydrate_and_evaluate_refs(
                     tspace = str(tr[0])
                     if tr[1]:
                         tomb_space_ids.add((tspace, str(tr[1]).lower()))
-                    if tr[2]:
+                    if tr[2] and str(tr[2]) not in truth.TRIVIAL_SCALAR_HASHES:
                         tomb_space_hashes.add((tspace, str(tr[2])))
 
             if all_hashes:
-                hlist = sorted(all_hashes)
-                hmarks = ",".join("?" for _ in hlist)
-                if v2_space:
-                    hrows = con.execute(
-                        f"SELECT space, target_id, content_sha256 FROM content_tombstones WHERE space = ? AND content_sha256 IN ({hmarks})",
-                        (v2_space, *hlist),
-                    ).fetchall()
-                else:
-                    hrows = con.execute(
-                        f"SELECT space, target_id, content_sha256 FROM content_tombstones WHERE content_sha256 IN ({hmarks})",
-                        hlist,
-                    ).fetchall()
-                for tr in hrows:
-                    tspace = str(tr[0])
-                    if tr[1]:
-                        tomb_space_ids.add((tspace, str(tr[1]).lower()))
-                    if tr[2]:
-                        tomb_space_hashes.add((tspace, str(tr[2])))
+                hlist = sorted(h for h in all_hashes if h not in truth.TRIVIAL_SCALAR_HASHES)
+                if hlist:
+                    hmarks = ",".join("?" for _ in hlist)
+                    if v2_space:
+                        hrows = con.execute(
+                            f"SELECT space, target_id, content_sha256 FROM content_tombstones WHERE space = ? AND content_sha256 IN ({hmarks})",
+                            (v2_space, *hlist),
+                        ).fetchall()
+                    else:
+                        hrows = con.execute(
+                            f"SELECT space, target_id, content_sha256 FROM content_tombstones WHERE content_sha256 IN ({hmarks})",
+                            hlist,
+                        ).fetchall()
+                    for tr in hrows:
+                        tspace = str(tr[0])
+                        if tr[1]:
+                            tomb_space_ids.add((tspace, str(tr[1]).lower()))
+                        if tr[2] and str(tr[2]) not in truth.TRIVIAL_SCALAR_HASHES:
+                            tomb_space_hashes.add((tspace, str(tr[2])))
 
         if rec_rows_by_id and stats.has_superseded_tombstones:
             rids = sorted(rec_rows_by_id.keys())
@@ -2287,18 +2278,13 @@ def _hydrate_and_evaluate_refs(
     eligible_candidates: list[CandidateItem] = []
     eligible_by_ref: dict[tuple[str, str, str], CandidateItem] = {}
 
-    # 6A. Evaluate facts
+    # 6A. Evaluate facts (key/override-ID tombstones only on read so forgetting one key never hides
+    # an unrelated surviving fact or override that happens to share the same value string).
     for frow in fact_rows:
         fkeys_set = set(frow.keys())
         fspace = str(frow["space"]) if "space" in fkeys_set else "general"
         fkey = str(frow["key"])
-        f_chash = (str(frow["content_sha256"] or "") if "content_sha256" in fkeys_set else "") or truth.normalize_content_hash(str(frow["value"] or ""))
-        f_val_hash = truth.normalize_content_hash(str(frow["value"] or ""))
-        if (
-            (fspace, fkey.lower()) in tomb_space_ids
-            or (f_chash and (fspace, f_chash) in tomb_space_hashes)
-            or (f_val_hash and (fspace, f_val_hash) in tomb_space_hashes)
-        ):
+        if (fspace, fkey.lower()) in tomb_space_ids:
             not_loaded["forgotten"] += 1
             continue
         fstatus = str(frow["status"])
@@ -2308,9 +2294,13 @@ def _hydrate_and_evaluate_refs(
         if "epistemic" in fkeys_set and str(frow["epistemic"]) == "tentative" and not include_tentative:
             not_loaded["tentative"] += 1
             continue
+        live_ovs = [
+            ov for ov in overrides_by_space_key.get((fspace, fkey), [])
+            if (fspace, str(ov["id"]).lower()) not in tomb_space_ids
+        ]
         fview = truth.evaluate_fact_truth(
             frow,
-            overrides_by_space_key.get((fspace, fkey), []),
+            live_ovs,
             now_ts=now_ts,
             include_tentative=include_tentative,
         )
@@ -2329,12 +2319,6 @@ def _hydrate_and_evaluate_refs(
             else:
                 not_loaded["below_gate"] += 1
             continue
-
-        if fview.is_override:
-            ov_val_hash = truth.normalize_content_hash(fview.value)
-            if ov_val_hash and (fspace, ov_val_hash) in tomb_space_hashes:
-                not_loaded["forgotten"] += 1
-                continue
 
         if fview.source_id in redacted_sources:
             not_loaded["redacted"] += 1
@@ -2620,11 +2604,86 @@ def _discover_semantic_fallback_candidates(
     return truth_verified[:top_k], by_ref
 
 
+_PREF_QUERY_TERMS = frozenset({"preference", "preferences", "pref", "prefs"})
+_PREF_SCOPE_FILLER = frozenset({
+    "personal", "general", "user", "default", "own", "current",
+    "list", "show", "get", "check", "print", "view", "display", "saved", "stored",
+})
+_SELF_REF_RE = re.compile(r"\b(?:i|me|my|mine|we|our|ours)\b", re.I)
+_PREF_SUBJECT_ALIASES: dict[str, frozenset[str]] = {
+    "communication": frozenset({
+        "reply", "replies", "response", "responses", "answer", "answers",
+        "concise", "brief", "short", "verbose", "tone", "style", "message",
+        "messages", "writing", "write", "format", "formatted", "email", "slack",
+        "communicate", "communication", "comms", "direct", "plain",
+    }),
+    "comms": frozenset({
+        "reply", "replies", "response", "responses", "concise", "brief",
+        "short", "tone", "style", "message", "messages", "writing", "email", "slack",
+    }),
+    "writing": frozenset({
+        "reply", "replies", "response", "responses", "concise", "brief",
+        "short", "tone", "style", "prose", "markdown", "format", "write", "writing",
+    }),
+    "style": frozenset({
+        "reply", "replies", "response", "responses", "concise", "brief",
+        "short", "tone", "style", "format", "formatted", "writing",
+    }),
+    "coding": frozenset({
+        "code", "coding", "typescript", "javascript", "python", "pnpm", "npm",
+        "bun", "vitest", "jest", "lint", "test", "tests", "commit", "commits",
+        "pr", "prs", "git", "editor", "ide", "shell", "terminal", "strict",
+        "framework", "stack", "tabs", "spaces", "indentation",
+    }),
+    "code": frozenset({
+        "code", "coding", "typescript", "javascript", "python", "pnpm", "npm",
+        "bun", "vitest", "jest", "commit", "commits", "pr", "prs", "strict",
+        "style", "tabs", "spaces", "indentation",
+    }),
+    "workflow": frozenset({
+        "commit", "commits", "pr", "prs", "git", "command", "commands",
+        "runnable", "terminal", "test", "tests", "workflow", "deploy",
+    }),
+    "diet": frozenset({
+        "diet", "dietary", "vegetarian", "vegan", "pescatarian", "allergy",
+        "allergies", "allergic", "peanut", "peanuts", "nut", "nuts", "gluten",
+        "dairy", "halal", "kosher", "food", "meal", "meals", "eat",
+    }),
+    "dietary": frozenset({
+        "diet", "dietary", "vegetarian", "vegan", "pescatarian", "allergy",
+        "allergies", "allergic", "peanut", "peanuts", "nut", "nuts", "gluten",
+        "dairy", "halal", "kosher", "food", "meal", "meals", "eat",
+    }),
+    "food": frozenset({
+        "diet", "dietary", "vegetarian", "vegan", "pescatarian", "allergy",
+        "allergies", "allergic", "peanut", "peanuts", "nut", "nuts", "gluten",
+        "dairy", "halal", "kosher", "food", "meal", "meals", "eat",
+    }),
+}
+
+
+def _is_preference_inventory_query(q_analysis: QueryAnalysis) -> bool:
+    """True when an explicit_recall query asks about the user's saved preferences."""
+    if q_analysis.utility_kind == "hard" and not q_analysis.has_memory_cue:
+        return False
+    has_pref_term = any(
+        (not g.is_faint) and (g.term in _PREF_QUERY_TERMS or bool(set(g.lit) & _PREF_QUERY_TERMS))
+        for g in q_analysis.groups
+    )
+    if not has_pref_term:
+        return False
+    return bool(
+        _SELF_REF_RE.search(q_analysis.raw)
+        or q_analysis.wh_focus.focus_type in ("what", "which", "how")
+    )
+
+
 def _stage1_discover_and_hydrate(
     con: sqlite3.Connection,
     q_analysis: QueryAnalysis,
     stats: _VaultStats,
     *,
+    mode: RecallMode = "explicit_recall",
     v2_space: str | None,
     v1_proj_space: str | None,
     project: str | None,
@@ -2734,6 +2793,27 @@ def _stage1_discover_and_hydrate(
                         _add_ref(("fact", "general", str(r[0])), "expanded_or", 0.0)
             except sqlite3.Error:
                 pass
+
+    # 3B. Scoped preference discovery for explicit preference inventory queries (NEVER in auto_turn)
+    if mode == "explicit_recall" and _is_preference_inventory_query(q_analysis):
+        pref_where = ["kind = 'preference'", "status IN ('active','open','waiting','disputed')"]
+        pref_params: list[Any] = []
+        if stats.has_space_col and v2_space:
+            pref_where.append("space = ?")
+            pref_params.append(v2_space)
+        elif v1_proj_space:
+            pref_where.append("project_id = ?")
+            pref_params.append(v1_proj_space)
+        pref_cols = "id, space" if stats.has_space_col else "id"
+        try:
+            for r in con.execute(
+                f"SELECT {pref_cols} FROM records WHERE {' AND '.join(pref_where)} ORDER BY updated_at DESC LIMIT 25",
+                pref_params,
+            ).fetchall():
+                pspace = str(r[1]) if stats.has_space_col else "general"
+                _add_ref(("record", pspace, str(r[0])), "expanded_or", 0.0)
+        except sqlite3.Error:
+            pass
 
     # 4. FTS5 3-pass discovery (Pass 1 AND literal, Pass 2 AND expanded, Pass 3 OR expanded)
     active_groups = tuple(g for g in q_analysis.groups if not g.is_faint) or q_analysis.groups
@@ -3214,7 +3294,7 @@ def _evaluate_candidate(
     matched_pred_indices = tuple(sorted(matched_pred_set))
     all_matched_indices = tuple(sorted(set(anchor_group_indices) | matched_pred_set))
 
-    # 6. Universal grammatical wh-focus weighting & contradiction checks (fixes C02: R10, F04, A16, A18).
+    # 6. Universal grammatical wh-focus weighting & contradiction checks.
     wh = q_analysis.wh_focus
     focus_matched = False
     contradicts_focus = False
@@ -3514,7 +3594,23 @@ def _evaluate_candidate(
         if contradicts_focus:
             return None, "focus_mismatch"
 
-        # A2: Record-centric preference / constraint applicability (fixes C11 without full-prompt dilution!)
+        # Prevent bare literal 'preferences' in auto_turn from admitting an unrelated qualified preference
+        # (e.g. 'What are my Acme travel preferences?' against an Acme communication preference).
+        if any(g.term in _PREF_QUERY_TERMS for g in pred_groups):
+            has_non_pref_hit = any(
+                g.index in matched_pred_set and g.term not in _PREF_QUERY_TERMS
+                for g in pred_groups
+            )
+            has_unmatched_qual = any(
+                g.index not in matched_pred_set
+                and g.term not in _PREF_QUERY_TERMS
+                and g.term not in _PREF_SCOPE_FILLER
+                for g in pred_groups
+            )
+            if has_unmatched_qual and not has_non_pref_hit:
+                return None, "below_gate"
+
+        # A2: Record-centric preference / constraint applicability (prevents full-prompt dilution).
         if cand.kind in ("preference", "constraint"):
             if (explicit_anchor or unique_slot_anchor) and len(matched_pred_indices) >= 1 and (exact_slot_leaf_hit or raw_matched_pred_idf >= 1.2):
                 reason = f"{cand.kind} for {anchor_label or cand.project_id}"
@@ -3593,6 +3689,66 @@ def _evaluate_candidate(
     if contradicts_focus:
         return None, "focus_mismatch"
 
+    # Did the query explicitly name a different vault entity/project anchor that this candidate lacks?
+    vault_anchor_pool = stats.project_tokens | stats.key_prefixes
+    query_has_other_vault_anchor = bool(
+        not explicit_anchor
+        and any(g.term in vault_anchor_pool for g in asked_pred_groups)
+    )
+
+    # E2-pref: Bounded explicit_recall-only lookup over scoped kind='preference' records.
+    # Runs BEFORE generic E2/E4 so a bare 'preferences'->'prefer' hit cannot hijack a qualified
+    # preference question like 'What are my travel preferences?' or 'What are my coding preferences?'.
+    if _is_preference_inventory_query(q_analysis):
+        has_self_ref = bool(_SELF_REF_RE.search(q_analysis.raw))
+        anchor_hit_set = set(anchor_matched_terms)
+        qualifiers = [
+            g
+            for g in q_analysis.groups
+            if not g.is_faint
+            and g.term not in _PREF_QUERY_TERMS
+            and not (set(g.lit) & _PREF_QUERY_TERMS)
+            and g.term not in _PREF_SCOPE_FILLER
+            and g.term not in anchor_hit_set
+        ]
+        cand_forms = surfaces.predicate_forms | surfaces.slot_leaf_forms | surfaces.entity_anchors
+
+        def _qual_matches(qg: QueryGroup) -> bool:
+            q_forms = set(qg.lit) | set(qg.syns) | {qg.term}
+            alias_forms = _PREF_SUBJECT_ALIASES.get(qg.term, frozenset())
+            return (
+                bool(q_forms & cand_forms)
+                or any(" " in t and _phrase_present(surfaces.full_folded_text, t) for t in q_forms)
+                or bool(alias_forms & cand_forms)
+            )
+
+        pref_other_anchor = bool(
+            not explicit_anchor
+            and any(
+                g.term in vault_anchor_pool and g.term not in _PREF_SUBJECT_ALIASES
+                for g in asked_pred_groups
+            )
+        )
+        if cand.kind == "preference" and not pref_other_anchor and not unmatched_named_entities:
+            if not qualifiers:
+                if has_self_ref:
+                    score = 4.5
+                    return _admit("E2_preference_inventory", "preference_match", "saved preference", anchored_flag=True)
+                return None, "below_gate"
+            if has_self_ref and all(_qual_matches(qg) for qg in qualifiers):
+                score = 5.0
+                return _admit(
+                    "E2_preference_subject",
+                    "preference_match",
+                    f"preference for {qualifiers[0].term}",
+                    anchored_flag=True,
+                )
+            return None, "below_gate"
+        if not qualifiers and not has_self_ref:
+            return None, "below_gate"
+        if qualifiers and not any(_qual_matches(qg) for qg in qualifiers):
+            return None, "below_gate"
+
     # E2: Anchored (explicit entity anchor, unique slot, ambient project, or personal self-anchor)
     is_e2_anchored = explicit_anchor or unique_slot_anchor or ambient_project_anchor or personal_self_anchor
     if is_e2_anchored:
@@ -3669,14 +3825,7 @@ def _evaluate_candidate(
                     reason = f"matched attribute {attr_label or anchor_label}"
                 return _admit("E2_anchored", "anchored_attribute", reason, anchored_flag=True)
 
-    # Did the query explicitly name a different vault entity/project anchor that this candidate lacks?
-    vault_anchor_pool = stats.project_tokens | stats.key_prefixes
-    query_has_other_vault_anchor = bool(
-        not explicit_anchor
-        and any(g.term in vault_anchor_pool for g in asked_pred_groups)
-    )
-
-    # E4: Single-attribute personal / scope question (fixes C09 without 2-word unanchored floor!)
+    # E4: Single-attribute personal / scope question (avoids requiring 2-word unanchored floor).
     if len(matched_pred_indices) >= 1 and generic_ratio <= 0.50 and not query_has_other_vault_anchor and not unmatched_named_entities:
         focused_small = 1 <= len(asked_pred_groups) <= 2
         if focused_small:
@@ -4592,6 +4741,7 @@ def evaluate_vault_recall(
             con,
             q_analysis,
             stats,
+            mode=mode,
             v2_space=v2_space,
             v1_proj_space=v1_proj_space,
             project=project,
@@ -4803,10 +4953,14 @@ def evaluate_vault_recall(
             latency_ms=_elapsed_ms(),
         )
 
+    is_pref_list = bool(admitted) and any(
+        a.path in ("E2_preference_inventory", "E2_preference_subject") for a in admitted
+    )
+    eff_plural_list = bool(q_analysis.is_plural_list or is_pref_list)
     single_attr_focus = bool(
         q_analysis.wh_focus.focus_type in ("who", "what", "where", "when")
         and not q_analysis.wh_focus.is_multi_aspect
-        and not q_analysis.is_plural_list
+        and not eff_plural_list
     )
     q_terms = frozenset(
         w
@@ -4824,7 +4978,7 @@ def evaluate_vault_recall(
         max_items=max_items,
         label_scope=label_scope,
         single_attribute_focus=single_attr_focus,
-        is_plural_list=q_analysis.is_plural_list,
+        is_plural_list=eff_plural_list,
         query_terms=q_terms,
     )
     for k, v in packed.not_loaded.items():

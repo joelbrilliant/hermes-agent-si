@@ -1,5 +1,5 @@
 name: agent-si
-version: 0.3.0
+version: 0.3.1
 description: "Verifiable-silence, anti-hallucination memory for Hermes powered by brill-brain. Stays silent (0 tokens) when nothing applies, auto-fires standing safety rules, tracks disputes without guessing, and searches past Hermes, Claude Code, Codex, Grok and Antigravity sessions. No LLM, no key, no network."
 author: Joel Brilliant
 license: Apache-2.0

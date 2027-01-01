@@ -229,3 +229,64 @@ def test_shared_vault_facts_table_conflict_correction_and_full_history_forget(pr
     assert b"AU regional instance" not in raw_db
     assert b"EU regional instance" not in raw_db
 
+
+def test_v031_standing_trigger_validation_retry_and_legacy_work_project_remap(provider):
+    """Opus 5.6 audit fixes: standing trigger pre-validation + retry, and legacy project='work' remap in personal vault."""
+    from brill_brain import ledger as bb_ledger
+
+    # 1. Standing note without triggers must refuse cleanly AND allow immediate retry with triggers
+    provider.on_turn_start(1, "Never deploy straight to prod without approval.")
+    bad = call(
+        provider,
+        "brain_remember",
+        fact="Never deploy straight to prod without approval.",
+        quote="Never deploy straight to prod without approval",
+        standing=True,
+    )
+    assert bad["status"] == "refused" and "TRIGGERS" in bad["error"]
+
+    good = call(
+        provider,
+        "brain_remember",
+        fact="Never deploy straight to prod without approval.",
+        quote="Never deploy straight to prod without approval",
+        standing=True,
+        triggers=["deploy", "prod"],
+    )
+    assert good["status"] == "remembered" and good["standing"] is True
+    assert "Never deploy straight to prod" in provider.prefetch("Can I deploy straight to prod now?")
+
+    # 2. Legacy facts-table row with project_id='work' in a personal vault must migrate cleanly on conflict (no ERR_SCOPE_MISMATCH)
+    bb_ledger.remember(
+        provider._brain.dir,
+        key="ops.region",
+        value="sydney",
+        space="personal",
+        project="general",
+        confirmed=True,
+        source_text="Primary region is Sydney.",
+        author="Alex",
+        agent="cli",
+    )
+    # Simulate legacy pre-v0.3.5 row that carried project_id='work' inside a personal DB
+    import sqlite3
+    con = sqlite3.connect(str(provider._brain.dir / "brain.sqlite3"))
+    try:
+        con.execute("INSERT OR IGNORE INTO projects (id, title, space, status, created_at, updated_at) VALUES ('work', 'Work', 'personal', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+        con.execute("UPDATE facts SET project_id = 'work' WHERE key = 'ops.region'")
+        con.commit()
+    finally:
+        con.close()
+
+    provider.on_turn_start(2, "Actually ops region moved to Melbourne.")
+    disp = call(
+        provider,
+        "brain_remember",
+        fact="Primary region is Melbourne.",
+        key="ops.region",
+        value="melbourne",
+        quote="ops region moved to Melbourne",
+    )
+    assert disp["status"] == "remembered" and disp["fact_status"] == "disputed", disp
+    assert {v["value"].lower() for v in disp["values"]} == {"sydney", "melbourne"}
+

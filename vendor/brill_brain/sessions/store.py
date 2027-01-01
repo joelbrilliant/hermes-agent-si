@@ -3,17 +3,20 @@ and ledger-synced tombstoning for past sessions.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 from brill_brain import wording
 from brill_brain.config import load_config
 from brill_brain.sessions.adapters import (
     ADAPTER_VERSION,
     SECRET_PATTERNS as _SECRET_PATTERNS,
+    UNSAFE_CWD_SENTINEL,
     SessionDescriptor,
     SessionRoots,
     contains_secret,
@@ -43,6 +46,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     fingerprint       TEXT NOT NULL,
     title             TEXT NOT NULL,
     cwd               TEXT NOT NULL DEFAULT '',
+    cwds_json         TEXT NOT NULL DEFAULT '[]',
     started_at        REAL NOT NULL DEFAULT 0,
     updated_at        REAL NOT NULL DEFAULT 0,
     message_count     INTEGER NOT NULL DEFAULT 0,
@@ -99,10 +103,12 @@ def _connect_rw(instance_dir: str | Path, *, timeout: float = 5.0) -> sqlite3.Co
     con.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
     con.execute("PRAGMA journal_mode = WAL")
     con.executescript(_SESSIONS_SCHEMA)
-    # Upgrade v1 databases cleanly if adapter_version column was absent
+    # Upgrade v1/v2 databases cleanly if adapter_version or cwds_json columns were absent
     cols = {r[1] for r in con.execute("PRAGMA table_info(sessions)").fetchall()}
     if "adapter_version" not in cols:
         con.execute("ALTER TABLE sessions ADD COLUMN adapter_version INTEGER NOT NULL DEFAULT 1")
+    if "cwds_json" not in cols:
+        con.execute("ALTER TABLE sessions ADD COLUMN cwds_json TEXT NOT NULL DEFAULT '[]'")
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -204,6 +210,87 @@ def _safe_title(desc: SessionDescriptor, kept_messages: list) -> str:
     return f"{desc.harness} session"
 
 
+def _normalize_cwd_path(raw: str | None) -> Path | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if s.lower().startswith("file://"):
+        parsed = urlparse(s)
+        s = unquote(parsed.path or "")
+        if not s:
+            return None
+    try:
+        return Path(s).expanduser().resolve()
+    except OSError:
+        return None
+
+
+def _path_under_prefix(candidate: Path, prefix: Path) -> bool:
+    if candidate == prefix or prefix in candidate.parents:
+        return True
+    c_low = str(candidate).lower().rstrip("/")
+    p_low = str(prefix).lower().rstrip("/")
+    return c_low == p_low or c_low.startswith(p_low + "/")
+
+
+def _extract_cwds(cwd: str | None, cwds: tuple[str, ...] | list[str] = ()) -> tuple[str, ...]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in (cwd, *cwds):
+        s = str(raw or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return tuple(out)
+
+
+def _decode_cwds_json(raw: str | None) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    try:
+        loaded = json.loads(raw)
+        if isinstance(loaded, list):
+            return tuple(str(x).strip() for x in loaded if isinstance(x, str) and x.strip())
+    except ValueError:
+        pass
+    return ()
+
+
+def _cwd_allowed(
+    cwd_or_cwds: str | tuple[str, ...] | list[str] | None,
+    *,
+    include_prefixes: tuple[Path, ...],
+    exclude_prefixes: tuple[Path, ...],
+) -> bool:
+    if not include_prefixes and not exclude_prefixes:
+        return True
+    if isinstance(cwd_or_cwds, str) or cwd_or_cwds is None:
+        raw_list: tuple[str, ...] = (cwd_or_cwds,) if cwd_or_cwds else ()
+    else:
+        raw_list = tuple(cwd_or_cwds)
+    if not raw_list:
+        # Fail closed whenever workspace boundaries are configured and the session has no recorded cwd.
+        return False
+    paths: list[Path] = []
+    for raw in raw_list:
+        if raw == UNSAFE_CWD_SENTINEL:
+            # A secret-shaped cwd could not be retained safely -> fail closed under workspace boundaries!
+            return False
+        cand = _normalize_cwd_path(raw)
+        if cand is None:
+            return False
+        paths.append(cand)
+    if exclude_prefixes and any(
+        _path_under_prefix(cand, pref) for cand in paths for pref in exclude_prefixes
+    ):
+        return False
+    if include_prefixes and any(
+        not any(_path_under_prefix(cand, pref) for pref in include_prefixes) for cand in paths
+    ):
+        return False
+    return True
+
+
 def sync_sessions(
     instance_dir: str | Path,
     *,
@@ -244,14 +331,48 @@ def sync_sessions(
             else:
                 con.commit()
         if not purged_any and has_pending_physical_scrub(con) is not None:
-            physical_scrub_ok, detail = _scrub_sessions_fts_and_vacuum(con, rebuild_fts=False)
+            physical_scrub_ok, detail = _scrub_sessions_fts_and_vacuum(con, rebuild_fts=True)
             if not physical_scrub_ok:
                 physical_scrub_warning = detail
+
+        # Enforce configured workspace CWD boundaries: retroactively purge any pre-existing excluded sessions!
+        include_prefixes = tuple(
+            p for p in (_normalize_cwd_path(x) for x in cfg.sessions.include_cwd_prefixes) if p is not None
+        )
+        exclude_prefixes = tuple(
+            p for p in (_normalize_cwd_path(x) for x in cfg.sessions.exclude_cwd_prefixes) if p is not None
+        )
+        purged_excluded = 0
+        if include_prefixes or exclude_prefixes:
+            violating: list[str] = []
+            for r in con.execute("SELECT id, cwd, cwds_json, adapter_version, source_path FROM sessions").fetchall():
+                cwds_all = _extract_cwds(r["cwd"], _decode_cwds_json(r["cwds_json"]))
+                if not _cwd_allowed(cwds_all, include_prefixes=include_prefixes, exclude_prefixes=exclude_prefixes):
+                    violating.append(str(r["id"]))
+                elif int(r["adapter_version"] or 0) < ADAPTER_VERSION:
+                    # Legacy pre-v5 rows only captured the first cwd; if the source transcript is gone,
+                    # we cannot verify later cwds -> fail closed and purge.
+                    sp = str(r["source_path"] or "")
+                    if not sp or not Path(sp).is_file():
+                        violating.append(str(r["id"]))
+            if violating:
+                con.execute("BEGIN IMMEDIATE")
+                for sid in violating:
+                    con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (sid,))
+                    con.execute("DELETE FROM messages WHERE session_fk = ?", (sid,))
+                    con.execute("DELETE FROM sessions WHERE id = ?", (sid,))
+                purged_excluded = len(violating)
+                mark_pending_physical_scrub_in_tx(con, f"purged {purged_excluded} excluded session(s)")
+                con.commit()
+                physical_scrub_ok, detail = _scrub_sessions_fts_and_vacuum(con, rebuild_fts=True)
+                if not physical_scrub_ok:
+                    physical_scrub_warning = detail
 
         # Key cache by full_id (per-session!) AND by source_path for single-session transcript files.
         known_by_id: dict[str, SessionDescriptor] = {}
         known_by_path: dict[str, SessionDescriptor] = {}
         for row in con.execute("SELECT * FROM sessions").fetchall():
+            row_cwds = _extract_cwds(row["cwd"], _decode_cwds_json(row["cwds_json"]))
             d = SessionDescriptor(
                 harness=row["harness"],
                 session_id=row["session_id"],
@@ -263,6 +384,7 @@ def sync_sessions(
                 updated_at=float(row["updated_at"]),
                 native_session_id=row["native_session_id"],
                 adapter_version=int(row["adapter_version"]),
+                cwds=row_cwds,
             )
             known_by_id[row["id"]] = d
             if row["harness"] != "hermes":
@@ -273,9 +395,25 @@ def sync_sessions(
         indexed_sessions = 0
         indexed_messages = 0
         skipped_secrets = 0
+        skipped_excluded = 0
+        purged_during_loop = False
 
         for desc in descriptors:
             full_id = f"{desc.harness}:{desc.session_id}"
+            desc_cwds = _extract_cwds(desc.cwd, desc.cwds)
+            if not _cwd_allowed(desc_cwds, include_prefixes=include_prefixes, exclude_prefixes=exclude_prefixes):
+                skipped_excluded += 1
+                if full_id in known_by_id:
+                    con.execute("BEGIN IMMEDIATE")
+                    con.execute("DELETE FROM messages_fts WHERE session_fk = ?", (full_id,))
+                    con.execute("DELETE FROM messages WHERE session_fk = ?", (full_id,))
+                    con.execute("DELETE FROM sessions WHERE id = ?", (full_id,))
+                    purged_excluded += 1
+                    purged_during_loop = True
+                    mark_pending_physical_scrub_in_tx(con, f"purged newly excluded session {full_id}")
+                    con.commit()
+                    known_by_id.pop(full_id, None)
+                continue
             prev = known_by_id.get(full_id)
             if (
                 prev is not None
@@ -295,7 +433,11 @@ def sync_sessions(
                 kept.append(m)
 
             safe_title = _safe_title(desc, kept)
-            safe_cwd = "" if contains_secret(desc.cwd or "") else (desc.cwd or "")
+            safe_cwd = "" if (desc.cwd == UNSAFE_CWD_SENTINEL or contains_secret(desc.cwd or "")) else (desc.cwd or "")
+            safe_cwds = [
+                UNSAFE_CWD_SENTINEL if (c == UNSAFE_CWD_SENTINEL or contains_secret(c)) else c
+                for c in desc_cwds
+            ]
 
             # Atomic re-check of tombstones inside BEGIN IMMEDIATE so an interleaved `forget` NEVER loses!
             con.execute("BEGIN IMMEDIATE")
@@ -313,12 +455,13 @@ def sync_sessions(
                 """
                 INSERT OR REPLACE INTO sessions (
                     id, harness, session_id, native_session_id, source_path, fingerprint,
-                    title, cwd, started_at, updated_at, message_count, adapter_version
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    title, cwd, cwds_json, started_at, updated_at, message_count, adapter_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     full_id, desc.harness, desc.session_id, desc.native_session_id,
                     desc.source_path, desc.fingerprint, safe_title, safe_cwd,
+                    json.dumps(safe_cwds),
                     desc.started_at, desc.updated_at, len(kept), ADAPTER_VERSION,
                 ),
             )
@@ -335,6 +478,11 @@ def sync_sessions(
             indexed_sessions += 1
             indexed_messages += len(kept)
 
+        if purged_during_loop or has_pending_physical_scrub(con) is not None:
+            physical_scrub_ok, detail = _scrub_sessions_fts_and_vacuum(con, rebuild_fts=True)
+            if not physical_scrub_ok:
+                physical_scrub_warning = detail
+
         totals = sessions_status(instance_dir)
     finally:
         con.close()
@@ -344,6 +492,8 @@ def sync_sessions(
         "sessions_indexed": indexed_sessions,
         "messages_indexed": indexed_messages,
         "skipped_secrets": skipped_secrets,
+        "skipped_excluded": skipped_excluded,
+        "purged_excluded": purged_excluded,
         "physical_scrub_complete": physical_scrub_ok,
         **({"physical_scrub_warning": physical_scrub_warning} if physical_scrub_warning else {}),
         "totals": totals,

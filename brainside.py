@@ -156,6 +156,16 @@ def _record_kind_and_tags(kind: str, *, standing: bool = False, extra_tags: tupl
     return "note", tuple(dict.fromkeys(tags))
 
 
+def _safe_project_for_space(project: str | None, space: str) -> str:
+    """Remap cross-boundary legacy project names ('work' in a personal vault) to 'general'."""
+    p = str(project or "").strip().lower() or "general"
+    if space == "personal" and p == "work":
+        return "general"
+    if space == "work" and p == "personal":
+        return "general"
+    return p
+
+
 class Brain:
     def __init__(self, instance_dir: Path):
         self.dir = Path(instance_dir)
@@ -313,7 +323,7 @@ class Brain:
                         timestamp=obs,
                         space="personal",
                         kind=rkind,  # type: ignore[arg-type]
-                        project=str(rec.get("project_id") or "general"),
+                        project=_safe_project_for_space(rec.get("project_id"), "personal"),
                         title=title,
                         content=body,
                         source_text=src_text,
@@ -889,6 +899,12 @@ class Brain:
         if evidence.normalise(quote) not in evidence.normalise(body):
             body = f'{body} The user\'s words: "{quote.strip()}"'
         rkind, rtags = _record_kind_and_tags(kind, standing=standing)
+        if standing and not triggers:
+            return {
+                "status": "refused",
+                "step": "record",
+                "error": "ERR_STANDING_TRIGGERS_REQUIRED: standing safety rules require at least one explicit trigger phrase",
+            }
         exp_iso = evidence.normalize_expires_at(expires_at)
         now_iso = bb_store.utc_now()
         ev = bb_truth.MemoryEvent(
@@ -1148,26 +1164,19 @@ class Brain:
                         "idempotent": True,
                         "note": "The claim cites the user's message. brain_get on the key shows the value with its source and date.",
                     }
-                # Retract single facts-table row FIRST and carry its claim into a slot record so auto_turn
-                # NEVER sees a stale active facts-table winner during a dispute!
+                # Carry the facts-table claim into a slot record BEFORE retracting the facts-table row so
+                # a rejected note() never leaves the original fact silently deleted!
                 orig = existing_table[0]
                 orig_ts = str(orig.get("updated_at") or now_iso)
                 orig_cid = f"rec-fact-{evidence.digest(key, cur_val, str(orig.get('source_id') or ''), size=12)}"
                 has_orig = any(_extract_fact_value(r).casefold() == cur_val.casefold() for r in existing_slots)
-                bb_ledger.retract(
-                    self.dir,
-                    key,
-                    space=self.space,
-                    reason="moved_to_disputed_slot",
-                    actor=AGENT,
-                )
                 if not has_orig:
                     orig_ev = bb_truth.MemoryEvent(
                         event_id=orig_cid,
                         timestamp=orig_ts,
                         space=self.space,  # type: ignore[arg-type]
                         kind="fact",
-                        project=str(orig.get("project_id") or "general"),
+                        project=_safe_project_for_space(orig.get("project_id"), self.space),
                         slot=key,
                         title=f"{key}: {cur_val}",
                         content=str(orig.get("quote") or cur_val),
@@ -1179,7 +1188,21 @@ class Brain:
                         tags=(f"{_FACT_VALUE_TAG_PREFIX}{cur_val}",),
                         idempotency_key=f"hermes:{orig_cid}",
                     )
-                    bb_ledger.note(self.dir, orig_ev)
+                    mig_res = bb_ledger.note(self.dir, orig_ev)
+                    mig_act = str(mig_res.get("action") or mig_res.get("status") or "")
+                    if not mig_res.get("stored") and mig_act != "dedup":
+                        return {
+                            "status": "refused",
+                            "step": "fact",
+                            "error": "; ".join(mig_res.get("warnings") or []) or mig_act or "failed to migrate existing fact",
+                        }
+                bb_ledger.retract(
+                    self.dir,
+                    key,
+                    space=self.space,
+                    reason="moved_to_disputed_slot",
+                    actor=AGENT,
+                )
                 existing_slots = self._slot_records(key)
 
             # Match primary observed_at when a different value already exists on `key` -> native brill-brain dispute!

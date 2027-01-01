@@ -27,6 +27,7 @@ from brill_brain.truth import (
     MAX_STANDING_PER_VAULT,
     POLICY_KINDS,
     STORABLE_RECORD_KINDS,
+    TRIVIAL_SCALAR_HASHES,
     VALID_CONFLICT_RESOLUTIONS,
     VALID_SOURCE_TYPES,
     VALID_SPACES,
@@ -37,6 +38,7 @@ from brill_brain.truth import (
     TruthValidationError,
     contains_secret,
     is_single_valued_slot,
+    is_trivial_scalar_value,
     normalize_content_hash,
     normalize_iso_utc,
     normalize_slug,
@@ -44,6 +46,7 @@ from brill_brain.truth import (
     row_to_truth_record,
     sanitize_reason_code,
     validate_record_id,
+    validate_standing_triggers,
 )
 
 REDACTED_MARKER = "[redacted]"
@@ -130,6 +133,12 @@ def resolve_space(
     if cfg.scope in ("personal", "work"):
         if clean_exp is not None and clean_exp != cfg.scope:
             raise LedgerError(f"ERR_SCOPE_MISMATCH: vault scope is {cfg.scope!r}, got {clean_exp!r}")
+        pid_check = sanitize_name(project_id)
+        if pid_check in ("personal", "work") and pid_check != cfg.scope:
+            raise LedgerError(
+                f"ERR_SCOPE_MISMATCH: vault scope is {cfg.scope!r}, cannot store --project {pid_check!r} here "
+                f"(create a separate vault with `brill-brain setup --name {pid_check}-ledger --scope {pid_check}`)"
+            )
         return cfg.scope  # type: ignore[return-value]
 
     if clean_exp is not None:
@@ -156,6 +165,23 @@ def resolve_space(
                 return str(prow["space"])  # type: ignore[return-value]
             parent = prow["parent_id"]
     return "general"
+
+
+def resolve_instance_space(
+    instance_dir: str | Path,
+    *,
+    project_id: str = "general",
+    explicit_space: str | None = None,
+) -> Space:
+    """Resolve effective space for CLI commands that construct a MemoryEvent before opening a write tx."""
+    from brill_brain.store import connect_ro
+
+    cfg = load_config(instance_dir)
+    con = connect_ro(instance_dir)
+    try:
+        return resolve_space(con, cfg, project_id=project_id, explicit_space=explicit_space)
+    finally:
+        con.close()
 
 
 def _ensure_project(
@@ -400,8 +426,8 @@ def remember(
     observed_at: str | None = None,
     valid_from: str | None = None,
     expires_at: str | None = None,
-    standing: bool = False,
-    triggers: tuple[str, ...] = (),
+    standing: bool | None = None,
+    triggers: tuple[str, ...] | None = None,
     keys: tuple[str, ...] = (),
     tags: tuple[str, ...] = (),
     justified_by: tuple[str, ...] = (),
@@ -446,16 +472,22 @@ def remember(
         raise LedgerError(f"invalid source_kind: {src_kind!r}")
 
     # Shared commit-barrier checks across remember(): secrets on ALL fields (including unit), untrusted taint, and standing provenance/kind.
-    for candidate_text in (text, value, unit, title, source_text, next_step, owner, due_date, *tags, *keys, *triggers):
+    raw_triggers = tuple(triggers or ())
+    for candidate_text in (text, value, unit, title, source_text, next_step, owner, due_date, *tags, *keys, *raw_triggers):
         if contains_secret(candidate_text):
             raise LedgerError("ERR_SECRET_REJECTED: secret material is not permitted in memory")
-    if eff_source_type == "untrusted_external" and (kind in POLICY_KINDS or standing):
+    if eff_source_type == "untrusted_external" and (kind in POLICY_KINDS or bool(standing)):
         raise LedgerError("ERR_TAINT_BLOCKED: untrusted_external cannot write policy or standing records")
-    if standing:
+    validated_triggers: list[str] = []
+    if standing is True:
         if is_fact or kind != "constraint":
             raise LedgerError("ERR_STANDING_INVALID: standing=True is permitted only on kind='constraint'")
         if not (confirmed and eff_source_type == "user_direct") or is_tentative:
             raise LedgerError("ERR_STANDING_PROVENANCE: standing constraints require confirmed user_direct provenance")
+        try:
+            validated_triggers = validate_standing_triggers(raw_triggers)
+        except TruthValidationError as exc:
+            raise LedgerError(str(exc)) from exc
 
     try:
         vf_iso = normalize_iso_utc(valid_from)
@@ -502,8 +534,9 @@ def remember(
             src_body = (source_text or text or f"{fkey} = {fval} {funit}".strip()).strip()
             chash = normalize_content_hash(fval)
 
-            # Enforce same-space content tombstones across entities/keys (preserving explicit same-key recreation).
-            if chash and not (allow_tombstoned_recreate and confirmed):
+            # Enforce same-space content tombstones across entities/keys (preserving explicit same-key recreation
+            # and never poisoning common trivial scalars like 'true'/'false'/'1' across unrelated keys).
+            if chash and not is_trivial_scalar_value(fval) and not (allow_tombstoned_recreate and confirmed):
                 trows = con.execute(
                     "SELECT target_type, target_id FROM content_tombstones WHERE space = ? AND content_sha256 = ?",
                     (eff_space, chash),
@@ -566,11 +599,14 @@ def remember(
                     is_tentative
                     or (
                         existing["confidence"] == "user_confirmed"
-                        and eff_source_type in ("assistant_inferred", "untrusted_external")
+                        and (not confirmed or eff_source_type in ("assistant_inferred", "untrusted_external"))
                     )
                 )
             ):
-                raise LedgerError("ERR_AUTHORITY_BLOCKED: tentative, inferred, or external writes cannot overwrite a settled fact")
+                raise LedgerError(
+                    "ERR_AUTHORITY_BLOCKED: unconfirmed, tentative, inferred, or external writes cannot overwrite a user_confirmed fact "
+                    "(pass --confirmed or use `brill-brain correct`)"
+                )
 
             src_id = _unique_source_id()
             _insert_source(
@@ -712,8 +748,9 @@ def remember(
 
         clean_rid = _validate_record_id(record_id) if record_id else None
 
-        # Enforce same-space content tombstones across entities/kinds (preserving explicit same-kind recreation).
-        if chash and not (allow_tombstoned_recreate and confirmed):
+        # Enforce same-space content tombstones across entities/kinds (preserving explicit same-kind recreation
+        # and ignoring legacy trivial-scalar tombstones).
+        if chash and not is_trivial_scalar_value(body) and not (allow_tombstoned_recreate and confirmed):
             trows = con.execute(
                 "SELECT target_type, target_id FROM content_tombstones WHERE space = ? AND content_sha256 = ?",
                 (eff_space, chash),
@@ -737,7 +774,6 @@ def remember(
         )
         tag_list = list(dict.fromkeys([*(t.strip().lower() for t in tags if t.strip()), *([norm_subj] if norm_subj and eff_slot is None else [])]))
         key_list = list(dict.fromkeys(k.strip() for k in keys if k.strip()))
-        trig_list = list(dict.fromkeys(t.strip().lower() for t in triggers if t.strip()))
         just_list = list(dict.fromkeys(j.strip() for j in justified_by if j.strip()))
 
         existing = None
@@ -766,13 +802,43 @@ def remember(
                 )
             ):
                 raise LedgerError("ERR_AUTHORITY_BLOCKED: tentative, inferred, or external writes cannot overwrite a settled record")
+
+        # Preserve existing standing metadata on explicit record_id replays when standing is omitted (standing=None).
+        if standing is None and existing is not None and existing["status"] != "forgotten" and int(existing["standing"] or 0) == 1:
+            eff_standing = True
+            if triggers is not None:
+                try:
+                    trig_list = validate_standing_triggers(raw_triggers)
+                except TruthValidationError as exc:
+                    raise LedgerError(str(exc)) from exc
+            else:
+                try:
+                    trig_list = list(json.loads(existing["triggers_json"] or "[]"))
+                except ValueError:
+                    trig_list = []
         else:
+            eff_standing = bool(standing)
+            trig_list = validated_triggers if eff_standing else list(dict.fromkeys(t.strip().lower() for t in raw_triggers if t.strip()))
+        if eff_standing:
+            if kind != "constraint":
+                raise LedgerError("ERR_STANDING_INVALID: standing=True is permitted only on kind='constraint'")
+            if not (confirmed and eff_source_type == "user_direct") or is_tentative:
+                raise LedgerError("ERR_STANDING_PROVENANCE: standing constraints require confirmed user_direct provenance")
+            try:
+                trig_list = validate_standing_triggers(trig_list)
+            except TruthValidationError as exc:
+                raise LedgerError(str(exc)) from exc
+        trig_json = json.dumps(trig_list)
+
+        if not clean_rid:
             existing = con.execute(
                 """
                 SELECT r.*, s.author AS source_author, s.content AS source_content
                 FROM records r JOIN sources s ON s.id = r.source_id
                 WHERE r.space = ? AND r.kind = ? AND r.project_id = ? AND r.title = ? AND r.body = ?
                   AND r.status = ? AND r.confidence = ? AND r.next_step = ? AND r.due_date = ? AND r.owner = ?
+                  AND r.standing = ? AND COALESCE(r.triggers_json, '[]') = ?
+                  AND COALESCE(r.subject, '') = ? AND COALESCE(r.valid_from, '') = ? AND COALESCE(r.expires_at, '') = ?
                   AND s.content = ? AND s.author = ?
                   AND r.status != 'forgotten'
                 ORDER BY r.updated_at DESC LIMIT 1
@@ -780,6 +846,8 @@ def remember(
                 (
                     eff_space, kind, pid, rec_title, body, rec_status, confidence,
                     next_step.strip(), due_date.strip(), owner.strip(),
+                    int(eff_standing), trig_json,
+                    (norm_subj or ""), (vf_iso or ""), (ex_iso or ""),
                     src_body, src_author,
                 ),
             ).fetchone()
@@ -797,6 +865,11 @@ def remember(
             and existing["next_step"] == next_step.strip()
             and existing["due_date"] == due_date.strip()
             and existing["owner"] == owner.strip()
+            and int(existing["standing"] or 0) == int(eff_standing)
+            and str(existing["triggers_json"] or "[]") == trig_json
+            and str(existing["subject"] or "") == (norm_subj or "")
+            and str(existing["valid_from"] or "") == (vf_iso or "")
+            and str(existing["expires_at"] or "") == (ex_iso or "")
             and existing["source_content"] == src_body
             and existing["source_author"] == src_author
         ):
@@ -823,7 +896,7 @@ def remember(
                 "idempotent_replay": True,
             }
 
-        if standing:
+        if eff_standing:
             other_standing = int(
                 con.execute(
                     "SELECT count(*) FROM records WHERE space = ? AND standing = 1 AND status IN ('active','open','waiting','disputed') AND id != ?",
@@ -867,7 +940,7 @@ def remember(
                     next_step.strip(), due_date.strip(), owner.strip(), now, now, agent,
                     eff_space, norm_subj, eff_slot, eff_epistemic, eff_source_type, applicability, agent, eff_obs,
                     vf_iso, ex_iso, inbox_ex_iso, json.dumps(just_list), json.dumps(key_list), json.dumps(tag_list),
-                    1 if standing else 0, json.dumps(trig_list), chash,
+                    1 if eff_standing else 0, trig_json, chash,
                 ),
             )
             action_label = "quarantined" if is_tentative else "created"
@@ -896,7 +969,7 @@ def remember(
                     next_step.strip(), due_date.strip(), owner.strip(), version, now, agent,
                     eff_space, norm_subj, eff_slot, eff_epistemic, eff_source_type, applicability, eff_obs,
                     vf_iso, ex_iso, inbox_ex_iso, json.dumps(just_list), json.dumps(key_list), json.dumps(tag_list),
-                    1 if standing else 0, json.dumps(trig_list), chash, rid,
+                    1 if eff_standing else 0, trig_json, chash, rid,
                 ),
             )
             action_label = "quarantined" if is_tentative else "updated"
@@ -989,6 +1062,8 @@ def correct(
     expected_version: int | None = None,
     status: str | None = None,
     next_step: str | None = None,
+    due_date: str | None = None,
+    owner: str | None = None,
     title: str | None = None,
     expires_at: str | None = None,
 ) -> dict:
@@ -1017,7 +1092,7 @@ def correct(
         raise LedgerError(f"invalid source_type: {eff_source_type!r}")
     if eff_source_type == "untrusted_external":
         raise LedgerError("ERR_TAINT_BLOCKED: untrusted_external cannot issue corrections")
-    for candidate_text in (new_val, title, source_text, reason, next_step):
+    for candidate_text in (new_val, title, source_text, reason, next_step, due_date, owner):
         if contains_secret(candidate_text):
             raise LedgerError("ERR_SECRET_REJECTED: secret material is not permitted in corrections")
 
@@ -1046,7 +1121,7 @@ def correct(
                 raise LedgerError(f"version conflict on fact {target!r}: expected {expected_version}, got {fact['version']}")
             fspace = str(fact["space"])
             new_chash = normalize_content_hash(new_val)
-            if new_chash:
+            if new_chash and not is_trivial_scalar_value(new_val):
                 trow = con.execute(
                     "SELECT 1 FROM content_tombstones WHERE space = ? AND content_sha256 = ? LIMIT 1",
                     (fspace, new_chash),
@@ -1154,7 +1229,7 @@ def correct(
                 raise LedgerError(f"version conflict on record {target!r}: expected {expected_version}, got {rec['version']}")
             rspace = str(rec["space"])
             new_chash = normalize_content_hash(new_val)
-            if new_chash:
+            if new_chash and not is_trivial_scalar_value(new_val):
                 trow = con.execute(
                     "SELECT 1 FROM content_tombstones WHERE space = ? AND content_sha256 = ? LIMIT 1",
                     (rspace, new_chash),
@@ -1164,6 +1239,8 @@ def correct(
             version = int(rec["version"]) + 1
             rec_status = _validate_writable_status(status) if status is not None else rec["status"]
             nxt = next_step.strip() if next_step is not None else rec["next_step"]
+            due = due_date.strip() if due_date is not None else rec["due_date"]
+            own = owner.strip() if owner is not None else rec["owner"]
             src_body = (source_text or f"Corrected {target}: {new_val}. {reason}".strip()).strip()
             rec_is_live_settled = rec["epistemic"] == "settled" and rec_status in LIVE_RECORD_STATUSES
             src_id = _unique_source_id()
@@ -1199,12 +1276,12 @@ def correct(
                 """
                 UPDATE records
                 SET title = ?, body = ?, status = ?, confidence = ?, source_type = ?, source_id = ?, next_step = ?,
-                    version = ?, updated_at = ?, updated_by = ?, expires_at = ?, content_sha256 = ?
+                    due_date = ?, owner = ?, version = ?, updated_at = ?, updated_by = ?, expires_at = ?, content_sha256 = ?
                 WHERE id = ?
                 """,
                 (
                     new_title, new_val, rec_status, new_conf, eff_source_type, src_id, nxt,
-                    version, now, agent, ex_iso if expires_at is not None else rec["expires_at"],
+                    due, own, version, now, agent, ex_iso if expires_at is not None else rec["expires_at"],
                     normalize_content_hash(new_val), target,
                 ),
             )
@@ -1327,7 +1404,7 @@ def _load_reconcile_candidates(
     ).fetchone()
     if tid_row and tid_row["target_id"]:
         tomb_ids.add(str(tid_row["target_id"]))
-    if content_hash:
+    if content_hash and not is_trivial_scalar_value(norm_event.content):
         th_row = con.execute(
             "SELECT content_sha256 FROM content_tombstones WHERE space = ? AND content_sha256 = ? LIMIT 1",
             (eff_space, content_hash),
@@ -1575,14 +1652,8 @@ def note(instance_dir: str | Path, event: MemoryEvent, *, enforce_content_tombst
                 "warnings": ["ERR_SECRET_REJECTED: secret material is not permitted in memory"],
                 "idempotent_replay": False,
             }
-            if event.idempotency_key:
-                con.execute(
-                    "INSERT OR REPLACE INTO idempotency_keys (actor, req_id, created_at, result_json) VALUES (?, ?, ?, ?)",
-                    (scoped_actor, event.idempotency_key, now, json.dumps(result, sort_keys=True)),
-                )
-                con.commit()
-            else:
-                con.rollback()
+            # Never cache rejected validation/policy outcomes in idempotency_keys.
+            con.rollback()
             return result
 
         pid = _ensure_project(con, event.project or "general", space=eff_space, now=now)
@@ -1648,14 +1719,8 @@ def note(instance_dir: str | Path, event: MemoryEvent, *, enforce_content_tombst
                 "warnings": list(decision.warnings),
                 "idempotent_replay": False,
             }
-            if event.idempotency_key:
-                con.execute(
-                    "INSERT OR REPLACE INTO idempotency_keys (actor, req_id, created_at, result_json) VALUES (?, ?, ?, ?)",
-                    (scoped_actor, event.idempotency_key, now, json.dumps(result, sort_keys=True)),
-                )
-                con.commit()
-            else:
-                con.rollback()
+            # Never cache rejected validation/policy outcomes in idempotency_keys.
+            con.rollback()
             return result
 
         new_rec = decision.new_record
@@ -1798,7 +1863,7 @@ def override_fact(
             raise LedgerError(f"no live settled base fact found for key {fkey!r}")
         fspace = str(fact["space"])
         ov_chash = normalize_content_hash(fval)
-        if ov_chash:
+        if ov_chash and not is_trivial_scalar_value(fval):
             trow = con.execute(
                 "SELECT 1 FROM content_tombstones WHERE space = ? AND content_sha256 = ? LIMIT 1",
                 (fspace, ov_chash),
@@ -1926,7 +1991,11 @@ def settle_inbox(
             (rec.space,),
         ).fetchall()
         tomb_ids = {str(r["target_id"]) for r in t_rows if r["target_id"]}
-        tomb_hashes = {str(r["content_sha256"]) for r in t_rows if r["content_sha256"]}
+        tomb_hashes = {
+            str(r["content_sha256"])
+            for r in t_rows
+            if r["content_sha256"] and str(r["content_sha256"]) not in TRIVIAL_SCALAR_HASHES
+        }
 
         ev = MemoryEvent(
             event_id=rec.id,
@@ -2234,9 +2303,12 @@ def _redact_fact_in_tx(
 ) -> int:
     fspace = str(fact_row["space"])
     fkey = str(fact_row["key"])
-    primary_chash = str(fact_row["content_sha256"] or "") or normalize_content_hash(str(fact_row["value"]))
+    raw_val = str(fact_row["value"] or "")
+    primary_chash = "" if is_trivial_scalar_value(raw_val) else (
+        str(fact_row["content_sha256"] or "") or normalize_content_hash(raw_val)
+    )
 
-    # Collect ALL erased content hashes (current, historical, and cascaded overrides) BEFORE blanking!
+    # Collect non-trivial erased content hashes (current, historical, and cascaded overrides) BEFORE blanking!
     hist_rows = con.execute(
         "SELECT old_value, new_value, source_id FROM fact_history WHERE space = ? AND fact_key = ?",
         (fspace, fkey),
@@ -2248,13 +2320,13 @@ def _redact_fact_in_tx(
     extra_hashes: set[str] = set()
     for hr in hist_rows:
         for val_s in (str(hr["old_value"] or ""), str(hr["new_value"] or "")):
-            if val_s and val_s != REDACTED_MARKER:
+            if val_s and val_s != REDACTED_MARKER and not is_trivial_scalar_value(val_s):
                 h = normalize_content_hash(val_s)
                 if h and h != primary_chash:
                     extra_hashes.add(h)
     for ovr in ov_rows:
         val_s = str(ovr["value"] or "")
-        if val_s and val_s != REDACTED_MARKER:
+        if val_s and val_s != REDACTED_MARKER and not is_trivial_scalar_value(val_s):
             h = normalize_content_hash(val_s)
             if h and h != primary_chash:
                 extra_hashes.add(h)
@@ -2843,34 +2915,35 @@ def forget_scoped(
             selected_fact_keys = fact_cand_keys
             selected_ov_ids = ov_cand_ids
 
-        # Same-space content-hash fan-out (complete victim set across records, facts, and overrides before redaction)
+        # Same-space content-hash fan-out for duplicate records ONLY (never cross-key fact or override
+        # collateral deletion, and never fanning out trivial scalars like 'true'/'false'/'1').
         victim_hashes: set[str] = set()
         for rid in selected_rec_ids:
-            h = str(rec_by_id[rid]["content_sha256"] or "") or normalize_content_hash(str(rec_by_id[rid]["body"]))
-            if h:
-                victim_hashes.add(h)
+            rbody = str(rec_by_id[rid]["body"] or "")
+            if not is_trivial_scalar_value(rbody):
+                h = str(rec_by_id[rid]["content_sha256"] or "") or normalize_content_hash(rbody)
+                if h:
+                    victim_hashes.add(h)
         for fk in selected_fact_keys:
-            h = str(fact_by_key[fk]["content_sha256"] or "") or normalize_content_hash(str(fact_by_key[fk]["value"]))
-            if h:
-                victim_hashes.add(h)
+            fval_s = str(fact_by_key[fk]["value"] or "")
+            if not is_trivial_scalar_value(fval_s):
+                h = str(fact_by_key[fk]["content_sha256"] or "") or normalize_content_hash(fval_s)
+                if h:
+                    victim_hashes.add(h)
         for oid in selected_ov_ids:
-            h = normalize_content_hash(str(ov_by_id[oid]["value"]))
-            if h:
-                victim_hashes.add(h)
+            oval_s = str(ov_by_id[oid]["value"] or "")
+            if not is_trivial_scalar_value(oval_s):
+                h = normalize_content_hash(oval_s)
+                if h:
+                    victim_hashes.add(h)
 
         if victim_hashes:
             for rid, rrow in rec_by_id.items():
-                h = str(rrow["content_sha256"] or "") or normalize_content_hash(str(rrow["body"]))
-                if h and h in victim_hashes:
-                    selected_rec_ids.add(rid)
-            for fk, frow in fact_by_key.items():
-                h = str(frow["content_sha256"] or "") or normalize_content_hash(str(frow["value"]))
-                if h and h in victim_hashes:
-                    selected_fact_keys.add(fk)
-            for oid, orow in ov_by_id.items():
-                h = normalize_content_hash(str(orow["value"]))
-                if h and h in victim_hashes:
-                    selected_ov_ids.add(oid)
+                rbody = str(rrow["body"] or "")
+                if not is_trivial_scalar_value(rbody):
+                    h = str(rrow["content_sha256"] or "") or normalize_content_hash(rbody)
+                    if h and h in victim_hashes:
+                        selected_rec_ids.add(rid)
 
         removed_ids: list[str] = []
         for fk in sorted(selected_fact_keys):
@@ -2882,7 +2955,8 @@ def forget_scoped(
         for oid in sorted(selected_ov_ids):
             orow = ov_by_id[oid]
             fkey = str(orow["fact_key"])
-            chash = normalize_content_hash(str(orow["value"]))
+            oval_s = str(orow["value"] or "")
+            chash = "" if is_trivial_scalar_value(oval_s) else normalize_content_hash(oval_s)
             con.execute(
                 "INSERT INTO content_tombstones (space, target_type, target_id, content_sha256, reason_code, actor, forgotten_at) VALUES (?, 'fact', ?, ?, ?, ?, ?)",
                 (eff_space, oid, chash, reason_code, actor, now),
